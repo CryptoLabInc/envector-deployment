@@ -94,8 +94,7 @@ envector-deployment/
 │   ├── helm/                        # Helm chart for K8s
 │   │   ├── Chart.yaml               # Chart metadata
 │   │   ├── values.yaml              # Configurable values
-│   │   ├── templates/               # K8s manifest templates (incl. HA PodDisruptionBudgets)
-│   │   └── tests/                   # Helm chart tests (HA)
+│   │   └── templates/               # K8s manifest templates (incl. HA PodDisruptionBudgets)
 │   └── README.md                    # K8s deployment guide
 ├── scripts/                         # Operational scripts
 │   ├── auth/                        # Keycloak token + user seeding helpers
