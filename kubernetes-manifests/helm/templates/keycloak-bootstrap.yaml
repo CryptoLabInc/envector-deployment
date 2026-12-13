@@ -1,5 +1,3 @@
-{{- /* bundledKeycloak.enabled arrives as a string via Marketplace --set; compare
-       on toString so a schema "false" default renders nothing. */}}
 {{- if eq (toString .Values.bundledKeycloak.enabled) "true" }}
 {{- $kcName := printf "%s-keycloak" (include "envector-chart.fullname" .) -}}
 {{- $bootstrapName := printf "%s-bootstrap" $kcName -}}
@@ -28,44 +26,14 @@ data:
     #       (sed / grep / head / tail / cut / tr / seq).
     #   Do NOT reintroduce awk / python3 / curl / jq / sha256sum here.
 
-    # Use FQDN so iss claim matches what envector validates (configmap auto-wire
-    # uses the same FQDN form).
     KC_URL="http://{{ $kcName }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.bundledKeycloak.service.port | default 8080 }}"
     REALM="{{ .Values.bundledKeycloak.realm }}"
     CLIENT_ID="{{ .Values.bundledKeycloak.clientId }}"
     AUDIENCE="{{ .Values.bundledKeycloak.audience }}"
-    {{- /* Render the SAME fallbacks the endpoint ConfigMap applies
-           (configmap.yaml: rolesClaim | default "envector_roles",
-           initialAdminRole | default "envector_admin"). A direct `helm install`
-           can set either value to an EMPTY STRING; the ConfigMap would still fall
-           back to the built-in defaults, but a blank value reaching this script
-           would write an empty roles-claim mapper (`claim.name=""`) or run
-           `add-roles --rolename ""` (aborting the hook), or mint tokens missing
-           the exact claim the endpoint validates. Default here too so the
-           bootstrap and the ConfigMap stay in agreement. */}}
     ROLES_CLAIM="{{ .Values.bundledKeycloak.rolesClaim | default "envector_roles" }}"
     INITIAL_ROLE="{{ .Values.bundledKeycloak.initialAdminRole | default "envector_admin" }}"
-    {{- /* The full set of enVector realm roles THIS CHART manages: the three
-           built-ins PLUS every role named in an operator-supplied
-           capabilityPolicyJson (the only path by which a custom initialAdminRole
-           is allowed to reach here). The revoke reconcile below strips any of
-           these the managed admin still holds that is NOT the configured
-           INITIAL_ROLE, so a downgrade between two CUSTOM roles actually removes
-           the old custom privilege — not only the three built-ins. Roles an
-           operator granted by hand in the console are absent here, so untouched. */}}
     MANAGED_ROLES="{{ include "envector-chart.bundledManagedRoles" (dict "policy" .Values.endpoint.auth.capabilityPolicyJson) }}"
-    {{- /* Scoped redirect URIs, NOT the wildcard ["*"]. Direct-access (password)
-           grant needs none, but a safe, explicit set keeps the client usable for
-           auth-code flows without opening an open-redirect. Includes the public
-           host (publicTls.host when publicTls is on, else bundledKeycloak.hostname)
-           and localhost for local dev. */}}
     {{- $kcHost := .Values.bundledKeycloak.hostname | default "" }}
-    {{- /* Effective public host: operator-set publicTls.host, or the sslip.io
-           sentinel on the auto-derive path. On the auto path the redirect URI
-           carries the sentinel host; the client uses direct-access (password)
-           grant which needs no redirect, and the reconcile Job realigns the live
-           serving host, so a sentinel redirect is harmless (kept for auth-code
-           completeness). */}}
     {{- $publicHost := include "envector-chart.publicTlsEffectiveHost" . }}
     {{- if and (eq (toString .Values.publicTls.enabled) "true") $publicHost }}
     {{- $kcHost = $publicHost }}
@@ -84,15 +52,9 @@ data:
     # master login below would fail (KC_BOOTSTRAP_ADMIN_PASSWORD is init-only, so the
     # stored master password never rotates) and the post-upgrade hook would fail.
     BOOTSTRAP_ADMIN_PASSWORD="${KC_BOOTSTRAP_ADMIN_PASSWORD}"
-    # REALM envector-admin user's desired password (rotatable via helm upgrade).
     ADMIN_PASSWORD="${KC_ADMIN_PASSWORD}"
     ADMIN_EMAIL="${KC_ADMIN_EMAIL}"
 
-    # Wait for Keycloak by looping the admin login itself. The hardened Keycloak
-    # 26 image ships no curl, so an HTTP readiness probe cannot run inside this
-    # container; a successful `kcadm.sh config credentials` both proves the
-    # server is up AND authenticates in one step. Same retry budget as before
-    # (60 attempts x 5s).
     echo "[bootstrap] waiting for Keycloak to be reachable (via kcadm login)..."
     KCADM_READY=0
     for i in $(seq 1 60); do
@@ -110,22 +72,12 @@ data:
       exit 1
     fi
 
-    # idempotent realm
     if ! /opt/keycloak/bin/kcadm.sh get realms/${REALM} >/dev/null 2>&1; then
       echo "[bootstrap] creating realm ${REALM}"
       /opt/keycloak/bin/kcadm.sh create realms \
         -s realm=${REALM} -s enabled=true
     fi
 
-    # client (audience). publicClient=true (no client secret needed for public
-    # grant types like direct grant / password). standardFlowEnabled=false: the
-    # bundled client is a DIRECT-ACCESS (password) grant client — it is never used
-    # for the browser authorization-code flow (matching the docker-compose realm
-    # import, which also sets standardFlowEnabled=false). Disabling standard flow
-    # makes the redirect URIs irrelevant, so the sslip.io sentinel redirect written
-    # on the auto-derive path (the real host isn't known until the reconcile Job
-    # runs) can never cause an invalid-redirect error — there is no auth-code flow
-    # to redirect. The scoped redirect URIs are kept only for completeness.
     CLIENT_UUID=$(/opt/keycloak/bin/kcadm.sh get clients -r ${REALM} \
       -q clientId=${CLIENT_ID} --fields id --format csv --noquotes \
       | head -1 || true)
@@ -142,18 +94,12 @@ data:
         -q clientId=${CLIENT_ID} --fields id --format csv --noquotes \
         | head -1)
     else
-      # Reconcile standardFlowEnabled + redirectUris on re-run so a client created
-      # by an earlier revision (default standardFlowEnabled=true, or the earlier
-      # wildcard/hostname redirect) is corrected in place, not left stale.
       echo "[bootstrap] reconciling client ${CLIENT_ID} (direct-access only) redirectUris"
       /opt/keycloak/bin/kcadm.sh update clients/${CLIENT_UUID} -r ${REALM} \
         -s standardFlowEnabled=false \
         -s "redirectUris=${REDIRECT_URIS}"
     fi
 
-    # Look up a client protocol-mapper UUID by name (empty if absent). Used to
-    # reconcile (update-in-place) value-dependent mappers on `helm upgrade`,
-    # instead of an existence-only check that would leave the old config stale.
     # kcadm `--format csv --noquotes` emits `id,name` rows with NO header line
     # (verified against Keycloak 26), so do NOT strip a first line. The default
     # image has no awk, so parse the two columns with a POSIX `while IFS=, read`
@@ -170,10 +116,6 @@ data:
         | head -1 || true
     }
 
-    # audience mapper: inject `aud=<AUDIENCE>` claim. Create if missing, else
-    # reconcile so a changed bundledKeycloak.audience is applied (otherwise the
-    # endpoint ConfigMap starts requiring the new aud while tokens still carry
-    # the old one -> every token fails audience validation).
     AUD_UUID=$(mapper_uuid envector-audience)
     if [ -z "${AUD_UUID}" ]; then
       echo "[bootstrap] adding audience mapper"
@@ -192,17 +134,6 @@ data:
         -s "config.\"access.token.claim\"=true"
     fi
 
-    # principal_id mapper: emit a STABLE principal_id claim from the user's
-    # immutable Keycloak id (the UUID Keycloak also stamps into `sub`), NOT the
-    # username. The backend persists principal_id as the owner of keys/indexes and
-    # as the audit identity; mapping it to username (which is derived from
-    # adminEmail) would silently transfer ownership + break audit continuity if the
-    # username ever changed. The user id never changes for a given Keycloak user,
-    # so ownership and audit identity are stable.
-    #
-    # Reconcile in place: an earlier chart version created this mapper against
-    # `username`. Update it (not existence-only) so an upgrade migrates the claim
-    # source to the immutable id instead of leaving the mutable mapping stale.
     PRINCIPAL_UUID=$(mapper_uuid envector-principal-id)
     if [ -z "${PRINCIPAL_UUID}" ]; then
       echo "[bootstrap] adding principal_id mapper (source: immutable user id)"
@@ -225,10 +156,6 @@ data:
         -s "config.\"access.token.claim\"=true"
     fi
 
-    # roles claim mapper: emit roles array as `${ROLES_CLAIM}`. Create if
-    # missing, else reconcile so a changed bundledKeycloak.rolesClaim is applied
-    # (otherwise the endpoint reads the new claim name while tokens still emit
-    # roles at the old one -> all authenticated calls are denied).
     ROLES_UUID=$(mapper_uuid envector-roles)
     if [ -z "${ROLES_UUID}" ]; then
       echo "[bootstrap] adding roles mapper"
@@ -251,13 +178,6 @@ data:
         -s "config.\"access.token.claim\"=true"
     fi
 
-    # realm-level roles. Always create the three chart-managed roles, PLUS the
-    # configured INITIAL_ROLE if the operator set bundledKeycloak.initialAdminRole
-    # to a name OUTSIDE that fixed set. Without creating it, the later
-    # `kcadm.sh add-roles --rolename ${INITIAL_ROLE}` grant would fail (the role
-    # does not exist) and abort the whole post-install/upgrade hook. The realm may
-    # already carry a matching role (created by hand or a prior run), so guard each
-    # create on an existence check to stay idempotent.
     for role in envector_reader envector_writer envector_admin "${INITIAL_ROLE}"; do
       if [ -z "${role}" ]; then continue; fi
       if ! /opt/keycloak/bin/kcadm.sh get roles/${role} -r ${REALM} >/dev/null 2>&1; then
@@ -266,23 +186,6 @@ data:
       fi
     done
 
-    # ---- initial realm admin user (the account operators log in with to obtain
-    #      enVector tokens; distinct from the master-realm bootstrap admin the Job
-    #      itself authenticates as).
-    #
-    #      The user is keyed on the username DERIVED from adminEmail (local-part).
-    #      Keycloak 26 disables unmanaged user attributes by default, so the prior
-    #      chart's `envector_managed_admin` marker attribute was silently dropped —
-    #      writing it did nothing and the next hook could not read it back. Rather
-    #      than enable unmanaged attributes just to store a marker, we identify the
-    #      admin the plain way kcadm supports: look it up by username.
-    #
-    #      TRADEOFF (documented in docs/runbooks/marketplace/gcp-auth-setup-guide.md
-    #      §C.5): because the lookup key is the username, ROTATING adminEmail to a
-    #      new local-part creates a NEW user rather than renaming the existing one
-    #      in place. Operators who change adminEmail should disable/delete the old
-    #      user in the Keycloak console. For the common case (adminEmail fixed for
-    #      the life of the install) this is a stable, in-place reconcile.
     USERNAME="${ADMIN_EMAIL%%@*}"
     if [ -z "${USERNAME}" ]; then USERNAME="envector-admin"; fi
 
@@ -320,40 +223,10 @@ data:
         -s enabled=true
     fi
 
-    # Set the realm-user password on every run.
-    #
-    # The prior chart gated set-password on a sha256 hash stored as a user
-    # attribute so a plain `helm upgrade` would not clobber a password the operator
-    # rotated in the console. That gate needed sha256sum + awk (compute the hash)
-    # and python3 (read the stored attribute back) — none of which exist in the
-    # default Keycloak image — and the marker attribute itself is dropped by KC 26's
-    # unmanaged-attribute default, so the gate could never actually read a prior
-    # hash. Rather than ship a "clever" gate that aborts the hook on the real image,
-    # set the password unconditionally from bundledKeycloak.adminPassword.
-    #
-    # DOCUMENTED CONSEQUENCE (guide §C.5): a `helm upgrade` re-applies
-    # bundledKeycloak.adminPassword to this realm user. If an operator rotates that
-    # user's password in the Keycloak console, keep bundledKeycloak.adminPassword in
-    # sync (or expect the console value to be reset on the next upgrade). The
-    # MASTER-realm superuser credential is separate and is NOT touched here, so a
-    # console rotation of the master admin is always preserved.
     echo "[bootstrap] setting password for ${USERNAME}"
     /opt/keycloak/bin/kcadm.sh set-password -r ${REALM} \
       --userid ${USER_UUID} --new-password "${ADMIN_PASSWORD}"
 
-    # RECONCILE the chart-managed role set (not add-only). On an upgrade that
-    # LOWERS bundledKeycloak.initialAdminRole (e.g. envector_admin ->
-    # envector_reader), an add-only grant would leave the old higher role in
-    # place, so the user's tokens keep envector_admin + its owner_bypass and the
-    # intended privilege reduction never takes effect. So: grant INITIAL_ROLE if
-    # missing, AND revoke every OTHER chart-managed enVector role the user still
-    # holds. The revoke set is MANAGED_ROLES (rendered above): the three built-ins
-    # PLUS every role named in an operator-supplied capabilityPolicyJson. That
-    # covers a downgrade between two CUSTOM roles (e.g. custom_admin ->
-    # custom_reader) — token validation unions capabilities across all held roles,
-    # so leaving the old custom role behind would keep its privileges. A role an
-    # operator granted by hand in the console is NOT in MANAGED_ROLES, so it is
-    # never stripped.
     EXISTING_ROLES=$(/opt/keycloak/bin/kcadm.sh get users/${USER_UUID}/role-mappings/realm -r ${REALM})
     if ! echo "${EXISTING_ROLES}" | grep -q "\"name\" : \"${INITIAL_ROLE}\""; then
       echo "[bootstrap] granting ${INITIAL_ROLE} to ${USERNAME}"
@@ -369,16 +242,6 @@ data:
       fi
     done
 
-    # NOTE (finding: managed admin cannot administer the Keycloak console):
-    #   This user only receives the enVector APPLICATION realm role
-    #   (${INITIAL_ROLE}), which grants enVector API capabilities — NOT the
-    #   Keycloak `realm-management` client roles (realm-admin / manage-users)
-    #   needed to add users or rotate passwords in the Keycloak ADMIN CONSOLE.
-    #   That is deliberate: console administration uses the SEPARATE master-realm
-    #   bootstrap credential (bundledKeycloak.bootstrapAdminPassword, Secret key
-    #   `bootstrap-password`), decoupled from this rotatable realm user. See guide
-    #   §C.4 (operator management) — log into /admin as the master admin, not as
-    #   this enVector admin, to manage the realm.
 
     echo "[bootstrap] done. user=${USERNAME} role=${INITIAL_ROLE}"
 ---
@@ -404,18 +267,7 @@ spec:
         component: keycloak-bootstrap
     spec:
       restartPolicy: OnFailure
-      {{- /* Use the chart's service account (consistent with every other workload)
-             so the Job is not rejected by clusters that disallow the default
-             account and inherits any configured registry/workload policy. */}}
       serviceAccountName: {{ include "envector-chart.serviceAccountName" . }}
-      {{- /* Honor the chart-wide automount opt-out: when
-             serviceAccount.automountServiceAccountToken=false, do not mount an API
-             token into this Job pod. Without this pod-level override the pod falls
-             back to the ServiceAccount default and still receives a token. NOTE: use
-             `dig` (default true, honoring an explicit false) rather than
-             `| default true` — Sprig's default() treats a boolean false as empty
-             and would coerce an explicit false back to true, silently ignoring the
-             opt-out. */}}
       automountServiceAccountToken: {{ dig "automountServiceAccountToken" true .Values.serviceAccount }}
       {{- if .Values.imagePullSecrets }}
       imagePullSecrets:
@@ -439,10 +291,6 @@ spec:
                 secretKeyRef:
                   name: {{ $kcName }}-admin
                   key: password
-            # Stable master-realm login credential (decoupled from the rotatable
-            # realm-user password), used for the `kcadm config credentials
-            # --realm master` login so an adminPassword rotation does not fail the
-            # Job's master login on `helm upgrade`.
             - name: KC_BOOTSTRAP_ADMIN_PASSWORD
               valueFrom:
                 secretKeyRef:

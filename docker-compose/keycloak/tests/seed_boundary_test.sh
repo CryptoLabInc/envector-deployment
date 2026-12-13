@@ -1,10 +1,4 @@
 #!/usr/bin/env bash
-# seed_boundary_test.sh -- what the seed lets the security account do in Keycloak, checked on a real Keycloak.
-#
-# Starts Keycloak 26.8.2 with envector's realm (no KMS), runs seed_local_keycloak_users.sh, and calls the Admin API
-# with the security account's token. check_envector_realm.py reads only the realm file; the group roles and
-# fine-grained permissions below are made by the seed, so only a running Keycloak shows them.
-# Needs docker, curl and python3. Listens on 127.0.0.1 only and removes its container when done.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -19,7 +13,6 @@ trap cleanup EXIT
 docker create --name "$name" -p 127.0.0.1::8080 \
   -e KC_BOOTSTRAP_ADMIN_USERNAME=kcadmin -e KC_BOOTSTRAP_ADMIN_PASSWORD=kcadmin \
   "$image" start-dev --import-realm >/dev/null
-# Copied in rather than mounted, so the runner's workspace needs no access from the container.
 cp "${root}/docker-compose/keycloak/import/envector-realm.json" "$import/"
 chmod -R a+rX "$import"
 docker cp "$import" "${name}:/opt/keycloak/data/import"
@@ -46,7 +39,6 @@ token() {
 admin="$(token master admin-cli kcadmin kcadmin)"
 security="$(token envector envector-cli security "$password")"
 
-# call TOKEN METHOD PATH [BODY]: the HTTP status.
 call() {
   curl -s -o /dev/null -w '%{http_code}' -X "$2" -H "Authorization: Bearer $1" -H 'content-type: application/json' \
     "${api}$3" ${4:+-d "$4"}
@@ -55,7 +47,6 @@ as_admin() { curl -sf -H "Authorization: Bearer ${admin}" "${api}$1"; }
 user_id() { as_admin "/users?username=$1&exact=true" | field 'v[0]["id"]'; }
 role() { as_admin "/roles/$1"; }
 
-# An account outside /envector-users, as the KMS's accounts are when envector runs with KMS.
 call "$admin" POST /users '{"username":"outsider","enabled":true}' >/dev/null
 outsider="$(user_id outsider)"
 member="$(user_id ops)"
@@ -71,13 +62,11 @@ expect() {
   fi
 }
 
-# envector's admin group holds query-users and nothing else of realm-management.
 group="$(as_admin /group-by-path/envector-security | field 'v["id"]')"
 rm_client="$(as_admin '/clients?clientId=realm-management' | field 'v[0]["id"]')"
 expect "query-users" "$(as_admin "/groups/${group}/role-mappings/clients/${rm_client}" | field '",".join(sorted(r["name"] for r in v))')" \
   "/envector-security holds only query-users"
 
-# What security may do: the members of /envector-users, and envector's roles.
 listed="$(curl -sf -H "Authorization: Bearer ${security}" "${api}/users?max=100" | field '",".join(sorted(u["username"] for u in v))')"
 expect "" "$(tr , '\n' <<<"$listed" | grep -x outsider || true)" "the user list leaves out accounts outside /envector-users"
 expect 201 "$(call "$security" POST /users '{"username":"made-by-security","enabled":true,"groups":["/envector-users"]}')" \
@@ -91,12 +80,10 @@ expect 204 "$(call "$security" DELETE "/users/${made}" )" "delete a member"
 expect 204 "$(call "$security" POST "/users/${outsider}/role-mappings/realm" "[$(role ops)]")" \
   "give an account outside /envector-users envector's role ops"
 
-# security reads and exports envector's audit records, as on main (security is a composite of audit-only and audit-exporter).
 scopes="$(curl -sf -X POST "${base}/realms/envector/protocol/openid-connect/token" -d grant_type=password -d client_id=envector-cli \
   -d username=security --data-urlencode "password=${password}" -d 'scope=openid audit:read audit:export' | field 'v["scope"]')"
 expect "audit:export audit:read" "$(tr ' ' '\n' <<<"$scopes" | grep '^audit:' | sort | xargs)" "security's token carries audit:read and audit:export"
 
-# What security may not do.
 expect 403 "$(call "$security" POST /users '{"username":"no-group","enabled":true}')" "create a user outside /envector-users"
 expect 403 "$(call "$security" PUT "/users/${outsider}/reset-password" '{"type":"password","value":"x-Password-1","temporary":false}')" \
   "set the password of an account outside /envector-users"

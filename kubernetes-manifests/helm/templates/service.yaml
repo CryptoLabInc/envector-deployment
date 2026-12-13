@@ -1,10 +1,6 @@
 # envector-chart/templates/service.yaml
 {{- /* dig defaults only when the key is absent; an explicit "" disables election. */ -}}
 {{- $electionBackend := dig "election" "backend" "k8s-lease" .Values.orchestrator }}
-{{- /* Backend, orchestrator and shaper select the leader-labeled pod for any
-       k8s-lease backend, incl. replicas=1: their readiness probe passes on a
-       standby, so the label is what keeps traffic on the leader. Compute turns
-       HA off at replicas=1. */ -}}
 {{- $orchestratorSelectsLeader := eq $electionBackend "k8s-lease" }}
 {{- $backendLeaderOnlyHA := eq (dig "election" "backend" "k8s-lease" .Values.backend) "k8s-lease" }}
 {{- $computeLeaderOnlyHA := and (eq (.Values.compute.election.backend | default "") "k8s-lease") (gt (int (.Values.compute.replicas | default 1)) 1) }}
@@ -28,10 +24,7 @@ spec:
       name: grpc
       targetPort: {{ .Values.endpoint.service.port | default 50050 }}
       protocol: TCP
-      {{- /* publicTls.enabled arrives as a string via Marketplace --set; compare
-             on toString so a schema "false" default does not force h2c. */}}
       {{- if or .Values.endpoint.service.grpcAppProtocol (eq (toString .Values.publicTls.enabled) "true") }}
-      {{- /* h2c => GKE Gateway sends cleartext HTTP/2 to the pod (no backend TLS). */}}
       appProtocol: {{ .Values.endpoint.service.grpcAppProtocol | default "kubernetes.io/h2c" }}
       {{- end }}
       {{- if and (eq (.Values.endpoint.service.type | default "ClusterIP") "NodePort") .Values.endpoint.service.nodePort }}

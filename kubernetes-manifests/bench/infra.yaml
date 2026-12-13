@@ -1,6 +1,3 @@
-# Postgres and MinIO for the k3s nightly, with the images, arguments and credentials of
-# docker-compose.infra.yml and .env.example. A restarted container must find its data, and emptyDir would
-# put it under the kubelet directory on elsa's small root disk; local-path PVCs keep it on /data/k3s/storage.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:

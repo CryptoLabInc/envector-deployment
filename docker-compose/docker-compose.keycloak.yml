@@ -1,20 +1,13 @@
-# docker-compose.keycloak.yml -- the local Keycloak (OIDC) as a compose project of its own, started by
-# keycloak_stack.sh. envector services and the KMS reach it through the host (host.docker.internal), which is why it
-# is published on every address; docker-compose.auth.yml points envector-endpoint at it.
 services:
   keycloak:
     image: quay.io/keycloak/keycloak:26.8.2
     pull_policy: "${PULL_POLICY:-always}"
-    # Production mode on its own Postgres, so realms, users and clients survive restarts. Without KMS it imports
-    # envector's realm (keycloak/import/envector-realm.json) once; with KMS (keycloak_stack.sh --no-import) it imports
-    # nothing, and the KMS's seed makes the realm he-kms, to which envector's seed adds envector's part.
     command: "${KEYCLOAK_START_ARGS:-start --import-realm}"
     ports:
       - "${KEYCLOAK_HOST_PORT:-8082}:8080"
     environment:
       KC_BOOTSTRAP_ADMIN_USERNAME: "${KEYCLOAK_BOOTSTRAP_ADMIN_USERNAME:-kcadmin}"
       KC_BOOTSTRAP_ADMIN_PASSWORD: "${KEYCLOAK_BOOTSTRAP_ADMIN_PASSWORD:-kcadmin}"
-      # The token issuer: the URL clients use, whatever address the services fetch keys from.
       KC_HOSTNAME: "${KEYCLOAK_HOSTNAME:-http://localhost:${KEYCLOAK_HOST_PORT:-8082}}"
       KC_HTTP_ENABLED: "true"
       KC_HOSTNAME_STRICT: "false"

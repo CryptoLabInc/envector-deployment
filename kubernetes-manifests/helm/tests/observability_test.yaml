@@ -46,7 +46,6 @@ tests:
       - hasDocuments:
           count: 6
 
-  # --- service name ---
   - it: names the backend container, annotation and OTEL_SERVICE_NAME alike
     template: templates/backend-deployment.yaml
     set:

@@ -22,11 +22,6 @@ spec:
         component: cloud-sql-proxy
     spec:
       serviceAccountName: {{ include "envector-chart.serviceAccountName" . }}
-      # Pod-level override honors the opt-out even with serviceAccount.create=false,
-      # where the chart does not own (and cannot modify) the externally managed SA.
-      # Safe under Workload Identity: --auto-iam-authn gets GCP IAM credentials from
-      # the metadata server (KSA->GSA binding), not the projected SA token. See the
-      # CAVEAT 2 note on serviceAccount.automountServiceAccountToken in values.yaml.
       automountServiceAccountToken: {{ dig "automountServiceAccountToken" true .Values.serviceAccount }}
       containers:
         - name: cloud-sql-proxy

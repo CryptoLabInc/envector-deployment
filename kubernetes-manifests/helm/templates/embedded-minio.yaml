@@ -56,8 +56,6 @@ spec:
         {{- end }}
       {{- end }}
       serviceAccountName: {{ include "envector-chart.serviceAccountName" . }}
-      # Pod-level override honors the opt-out even with serviceAccount.create=false,
-      # where the chart does not own (and cannot modify) the externally managed SA.
       automountServiceAccountToken: {{ dig "automountServiceAccountToken" true .Values.serviceAccount }}
       securityContext:
         runAsUser: 1000

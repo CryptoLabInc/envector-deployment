@@ -9,9 +9,6 @@ tests:
           path: automountServiceAccountToken
           value: true
 
-  # Regression guard: the old `| default true` coerced an explicit false back to
-  # true. The `dig` form must honor an explicit false (with a token-less HA
-  # backend so the safety guard does not fire).
   - it: honors an explicit false opt-out when HA does not need the token
     template: templates/serviceaccount.yaml
     set:
@@ -24,8 +21,6 @@ tests:
           path: automountServiceAccountToken
           value: false
 
-  # Fail-fast guard: opt-out is incompatible with k8s-lease election (needs the
-  # in-cluster token). The default electors are k8s-lease, so this must error.
   - it: fails fast when the opt-out conflicts with k8s-lease election
     template: templates/serviceaccount.yaml
     set:
@@ -35,10 +30,6 @@ tests:
       - failedTemplate:
           errorMessage: "serviceAccount.automountServiceAccountToken=false disables the pods' in-cluster ServiceAccount token, but backend/orchestrator/compute/shaper election.backend=k8s-lease needs it for leader election (rest.InClusterConfig). Unset the affected service's election.backend (or set it to an empty string to disable k8s-lease) -- backend also accepts 'single-node' and orchestrator also accepts 'postgres' as token-free alternatives -- or keep serviceAccount.automountServiceAccountToken enabled."
 
-  # Fail-fast guard covers compute/shaper too, not just backend/orchestrator.
-  # compute.election.backend=k8s-lease is a documented opt-in that also calls
-  # rest.InClusterConfig(); with backend/orchestrator on a token-less backend,
-  # ONLY the compute path can trigger the guard here.
   - it: fails fast when compute opts into k8s-lease with the opt-out
     template: templates/serviceaccount.yaml
     set:
@@ -52,9 +43,6 @@ tests:
       - failedTemplate:
           errorMessage: "serviceAccount.automountServiceAccountToken=false disables the pods' in-cluster ServiceAccount token, but backend/orchestrator/compute/shaper election.backend=k8s-lease needs it for leader election (rest.InClusterConfig). Unset the affected service's election.backend (or set it to an empty string to disable k8s-lease) -- backend also accepts 'single-node' and orchestrator also accepts 'postgres' as token-free alternatives -- or keep serviceAccount.automountServiceAccountToken enabled."
 
-  # compute's k8s-lease is inert at replicas<=1 (forced to "" by
-  # $computeLeaderOnlyHA), so it needs no token and the guard must NOT fire —
-  # compute.election.backend=k8s-lease + replicas=1 + opt-out is a valid config.
   - it: allows the opt-out with compute k8s-lease at replicas=1 (elector inert)
     template: templates/serviceaccount.yaml
     set:
@@ -70,9 +58,6 @@ tests:
           path: automountServiceAccountToken
           value: false
 
-  # Shaper's k8s-lease elector is emitted unconditionally (no replicas gate), so
-  # it needs the token at any replica count. Pin the shaper guard clause as the
-  # SOLE trigger (all other services token-less) so it can't be silently dropped.
   - it: fails fast when only shaper opts into k8s-lease with the opt-out
     template: templates/serviceaccount.yaml
     set:
@@ -86,9 +71,6 @@ tests:
       - failedTemplate:
           errorMessage: "serviceAccount.automountServiceAccountToken=false disables the pods' in-cluster ServiceAccount token, but backend/orchestrator/compute/shaper election.backend=k8s-lease needs it for leader election (rest.InClusterConfig). Unset the affected service's election.backend (or set it to an empty string to disable k8s-lease) -- backend also accepts 'single-node' and orchestrator also accepts 'postgres' as token-free alternatives -- or keep serviceAccount.automountServiceAccountToken enabled."
 
-  # shaper.enabled=false renders no shaper pod at all (templates/shaper-deployment.yaml
-  # gates on it too), so a leftover shaper.election.backend=k8s-lease in a shared
-  # values file must NOT trip the guard.
   - it: allows the opt-out when shaper is disabled despite shaper k8s-lease
     template: templates/serviceaccount.yaml
     set:
@@ -104,10 +86,6 @@ tests:
           path: automountServiceAccountToken
           value: false
 
-  # The guard must normalize noncanonical values the same way the Go electors do
-  # (services/internal/shaper/ha.NormalizeBackend trims+lowercases) — otherwise a
-  # value that passes the Go elector's own normalization would slip past the guard
-  # and only fail at pod startup instead of at render time.
   - it: fails fast on a noncanonical (whitespace/case) k8s-lease value
     template: templates/serviceaccount.yaml
     set:
@@ -121,20 +99,6 @@ tests:
       - failedTemplate:
           errorMessage: "serviceAccount.automountServiceAccountToken=false disables the pods' in-cluster ServiceAccount token, but backend/orchestrator/compute/shaper election.backend=k8s-lease needs it for leader election (rest.InClusterConfig). Unset the affected service's election.backend (or set it to an empty string to disable k8s-lease) -- backend also accepts 'single-node' and orchestrator also accepts 'postgres' as token-free alternatives -- or keep serviceAccount.automountServiceAccountToken enabled."
 
-  # Regression: the guard must fire for EVERY value that actually
-  # disables the mount, not only the exact string "false". Kubernetes' manifest
-  # YAML parser (sigs.k8s.io/yaml via yaml.v2 / YAML 1.1) coerces the bare/quoted
-  # falsy aliases no/No/NO/n/N/off/Off/OFF/False/FALSE to boolean false, so the
-  # rendered pod field automountServiceAccountToken=no disables the token mount
-  # while the OLD `== "false"` guard stayed silent -- shipping green with the
-  # DEFAULT k8s-lease electors (backend/orchestrator), whose pods then fail
-  # rest.InClusterConfig() at startup and silently break leader election. Here
-  # `serviceAccount.automountServiceAccountToken: "no"` is preserved by
-  # helm-unittest as the string "no" (verified: it renders the pod field as the
-  # literal "no"), which is exactly the helm-CLI `--set ...=no` string path the
-  # deployer takes; against the pre-fix guard this test is RED (no failedTemplate
-  # raised). The normalized falsy-set check (has $automount (list "false" "no" "n"
-  # "off")) makes it fire.
   - it: fails fast on a YAML falsy alias (no) that disables the mount
     template: templates/serviceaccount.yaml
     set:
@@ -144,8 +108,6 @@ tests:
       - failedTemplate:
           errorMessage: "serviceAccount.automountServiceAccountToken=false disables the pods' in-cluster ServiceAccount token, but backend/orchestrator/compute/shaper election.backend=k8s-lease needs it for leader election (rest.InClusterConfig). Unset the affected service's election.backend (or set it to an empty string to disable k8s-lease) -- backend also accepts 'single-node' and orchestrator also accepts 'postgres' as token-free alternatives -- or keep serviceAccount.automountServiceAccountToken enabled."
 
-  # Same defect, another alias: `off` (YAML 1.1 falsy) also disables the mount and
-  # must trip the guard under the default k8s-lease electors.
   - it: fails fast on a YAML falsy alias (off) that disables the mount
     template: templates/serviceaccount.yaml
     set:
@@ -155,9 +117,6 @@ tests:
       - failedTemplate:
           errorMessage: "serviceAccount.automountServiceAccountToken=false disables the pods' in-cluster ServiceAccount token, but backend/orchestrator/compute/shaper election.backend=k8s-lease needs it for leader election (rest.InClusterConfig). Unset the affected service's election.backend (or set it to an empty string to disable k8s-lease) -- backend also accepts 'single-node' and orchestrator also accepts 'postgres' as token-free alternatives -- or keep serviceAccount.automountServiceAccountToken enabled."
 
-  # Guard must NOT over-fire: a genuine enabled value (the YAML-truthy alias "yes")
-  # is not in the falsy set, so the render must succeed. The rendered pod field
-  # passes "yes" through raw and Kubernetes coerces it to boolean true.
   - it: allows an enabled value (yes) without firing the guard
     template: templates/serviceaccount.yaml
     set:
@@ -168,12 +127,9 @@ tests:
           path: automountServiceAccountToken
           value: "yes"
 
-  # embedded minio/postgres use `envector-chart.serviceAccountName`, which under
-  # serviceAccount.create=false resolves to an externally managed SA the chart
-  # cannot modify. The pod-level override must honor the opt-out regardless.
   - it: honors the opt-out on the embedded minio StatefulSet
     template: templates/embedded-minio.yaml
-    documentIndex: 2 # Secret, Service, StatefulSet
+    documentIndex: 2
     set:
       compute.license.token: d
       embeddedMinio.enabled: true
@@ -189,7 +145,7 @@ tests:
 
   - it: honors the opt-out on the embedded postgres StatefulSet
     template: templates/embedded-postgres.yaml
-    documentIndex: 2 # Secret, Service, StatefulSet
+    documentIndex: 2
     set:
       compute.license.token: d
       embeddedPostgres.enabled: true
@@ -203,18 +159,9 @@ tests:
           path: spec.template.spec.automountServiceAccountToken
           value: false
 
-  # cloud-sql-proxy runs under `envector-chart.serviceAccountName`, which under
-  # serviceAccount.create=false resolves to an externally managed SA the chart
-  # neither owns nor can modify -- so the pod-level automountServiceAccountToken
-  # override is the ONLY mechanism honoring the opt-out here. Safe to opt out:
-  # --auto-iam-authn authenticates via Workload Identity (metadata-server GCP
-  # creds), not the projected in-cluster SA token. The Deployment is the first
-  # rendered document (index 0); the trailing `---` Service is document 1 (which
-  # has no pod spec), so documentIndex must be pinned to 0 or the assertion runs
-  # against the Service and errors with "unknown path".
   - it: honors the opt-out on the cloud-sql-proxy Deployment
     template: templates/cloud-sql-proxy.yaml
-    documentIndex: 0 # Deployment, Service
+    documentIndex: 0
     set:
       compute.license.token: d
       cloudSQL.enabled: true
@@ -228,12 +175,6 @@ tests:
           path: spec.template.spec.automountServiceAccountToken
           value: false
 
-  # Core-workload pod-level coverage: the six primary Deployments/StatefulSets are
-  # the change's main target and each got the identical
-  # `dig "automountServiceAccountToken" true .Values.serviceAccount` edit. A
-  # dropped/reverted line on any of them would otherwise ship green, so pin the
-  # rendered pod-level override on each. All use the token-less HA backends
-  # (single-node) so the serviceaccount.yaml safety guard does not fire.
   - it: honors the opt-out on the endpoint Deployment pod
     template: templates/endpoint-deployment.yaml
     set:
@@ -262,11 +203,9 @@ tests:
           path: spec.template.spec.automountServiceAccountToken
           value: false
 
-  # compute-deployment.yaml renders a headless Service then the StatefulSet, so
-  # the pod spec lives in the second document.
   - it: honors the opt-out on the compute StatefulSet pod
     template: templates/compute-deployment.yaml
-    documentIndex: 1 # headless Service, StatefulSet
+    documentIndex: 1
     set:
       compute.license.token: d
       serviceAccount.automountServiceAccountToken: false
@@ -279,9 +218,6 @@ tests:
           path: spec.template.spec.automountServiceAccountToken
           value: false
 
-  # With shaper.election.backend=single-node the leader-only HA path is off, so
-  # shaper-deployment.yaml renders the plain Deployment branch (a single document,
-  # no headless Service).
   - it: honors the opt-out on the shaper Deployment pod
     template: templates/shaper-deployment.yaml
     set:
@@ -296,11 +232,9 @@ tests:
           path: spec.template.spec.automountServiceAccountToken
           value: false
 
-  # orchestrator-deployment.yaml renders a headless Service then the StatefulSet,
-  # so the pod spec lives in the second document.
   - it: honors the opt-out on the orchestrator StatefulSet pod
     template: templates/orchestrator-deployment.yaml
-    documentIndex: 1 # headless Service, StatefulSet
+    documentIndex: 1
     set:
       compute.license.token: d
       serviceAccount.automountServiceAccountToken: false

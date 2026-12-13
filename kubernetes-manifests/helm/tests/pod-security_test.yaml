@@ -1,6 +1,3 @@
-# Pod Security Admission "restricted" profile: every container and initContainer
-# must run non-root with no privilege escalation, all capabilities dropped and the
-# RuntimeDefault seccomp profile. scripts/qa/psa_restricted_check.py checks the full render.
 suite: pod security restricted profile
 set:
   compute.license.token: dummy

@@ -4,14 +4,6 @@ templates:
   - templates/gateway.yaml
   - templates/keycloak-bootstrap.yaml
 tests:
-  # Regression guard (real-GKE validated): the Gateway is a CRD, so
-  # `kubectl patch --type=merge` is a JSON Merge Patch (RFC 7386) that REPLACES
-  # the whole spec.listeners array — dropping the http (ACME) listener and the
-  # https listener's required port/protocol/tls, so the Gateway admission webhook
-  # rejects it ("spec.listeners[0].port: Required value") and the reconcile Job
-  # fails with BackoffLimitExceeded. The fix JSON-patches ONLY the https
-  # listener's hostname by index. This test pins that so it cannot regress to a
-  # merge-patch on the listeners array.
   - it: patches the Gateway https listener hostname via a JSON patch, not a merge-patch on the listeners array
     template: templates/sslip-reconcile-job.yaml
     documentSelector:
@@ -28,20 +20,13 @@ tests:
       bundledKeycloak.bootstrapAdminPassword: y
       bundledKeycloak.postgres.password: z
     asserts:
-      # The fix: locate the https listener index and JSON-patch its hostname.
       - matchRegex:
           path: data["reconcile.sh"]
           pattern: "kubectl patch gateway[\\s\\S]*--type=json[\\s\\S]*/spec/listeners/"
-      # Must NOT reintroduce the merge-patch that replaces the listeners array.
       - notMatchRegex:
           path: data["reconcile.sh"]
           pattern: "kubectl patch gateway[\\s\\S]*?--type=merge[\\s\\S]*?listeners"
 
-  # (A) Explicit autoSslipHost=true must NOT override a set host. When the operator
-  # supplies a real domain, publicTlsAutoSslip resolves OFF even with an explicit
-  # autoSslipHost=true (a set host is honored verbatim; the Job would overwrite the
-  # Gateway/routes/cert/issuer with a derived sslip.io name). Assert the Job renders
-  # NOTHING for that config.
   - it: does NOT render the reconcile Job when autoSslipHost=true but a real host is set
     template: templates/sslip-reconcile-job.yaml
     set:
@@ -58,8 +43,6 @@ tests:
       - hasDocuments:
           count: 0
 
-  # (A) Positive: autoSslipHost=true with an EMPTY host DOES render the Job (the
-  # auto-derive path is active and owns the public host).
   - it: DOES render the reconcile Job when autoSslipHost=true and host is empty
     template: templates/sslip-reconcile-job.yaml
     documentSelector:
@@ -81,12 +64,6 @@ tests:
       - isKind:
           of: Job
 
-  # Regression guard (real-GKE validated 2026-07-21): the reconcile Job runs
-  # `command: ["/bin/sh", ...]`, so its image MUST ship a shell. The original
-  # default registry.k8s.io/kubectl is DISTROLESS (no /bin/sh) and the container
-  # failed to start (exec /bin/sh: no such file or directory), killing the whole
-  # auto-derive path. Pin the default to a shell-bearing kubectl image and assert
-  # it never regresses to the distroless one.
   - it: defaults the reconcile Job to a shell-bearing kubectl image (not distroless)
     template: templates/sslip-reconcile-job.yaml
     documentSelector:
@@ -111,11 +88,6 @@ tests:
           path: spec.template.spec.containers[0].image
           pattern: "registry\\.k8s\\.io/kubectl"
 
-  # (B) External-OIDC path: the reconcile Job must NOT patch the endpoint OIDC issuer
-  # or roll the endpoint. ENVECTOR_AUTH_OIDC_ISSUER on the external-OIDC path is the
-  # operator's own issuer (unrelated to the public Gateway host), so overwriting it
-  # would reject every real token. With bundledKeycloak off, the issuer/rollout block
-  # is gated out entirely.
   - it: does NOT patch the endpoint OIDC issuer or roll the endpoint on the external-OIDC path
     template: templates/sslip-reconcile-job.yaml
     documentSelector:
@@ -139,9 +111,6 @@ tests:
           path: data["reconcile.sh"]
           pattern: "rolling endpoint Deployment"
 
-  # (B) Contrast: with bundledKeycloak on, the derived issuer IS the bundled
-  # Keycloak's issuer, so the Job DOES patch ENVECTOR_AUTH_OIDC_ISSUER + roll the
-  # endpoint to pick it up.
   - it: DOES patch the endpoint OIDC issuer on the bundled-Keycloak path
     template: templates/sslip-reconcile-job.yaml
     documentSelector:
@@ -163,9 +132,6 @@ tests:
           path: data["reconcile.sh"]
           pattern: "ENVECTOR_AUTH_OIDC_ISSUER"
 
-  # (D) Manual two-step (autoSslipHost=false + empty host) must RENDER the Gateway
-  # (no fail) with the sentinel host on the https listener, and must NOT render the
-  # reconcile Job (manual mode owns the host, not the Job).
   - it: renders the Gateway with the sentinel host in manual two-step mode
     template: templates/gateway.yaml
     documentSelector:
@@ -199,11 +165,6 @@ tests:
       - hasDocuments:
           count: 0
 
-  # (H) Auto-derive path requires cert-manager. Empty host + autoSslipHost=auto
-  # (default) means the final <ip>.sslip.io host is unknown until the LB IP is
-  # assigned, so a BYO TLS Secret cannot match it — only cert-manager can issue a
-  # cert in-cluster after the fact. With certManager off, the Gateway must fail to
-  # render rather than emit a Gateway that can never obtain a matching cert.
   - it: fails to render when the auto-derive path is on but cert-manager is off
     template: templates/gateway.yaml
     set:
@@ -218,8 +179,6 @@ tests:
       - failedTemplate:
           errorMessage: "publicTls auto-derive (empty publicTls.host with autoSslipHost=auto|true) requires publicTls.certManager.enabled=true. The sslip.io host is not known until the Gateway load balancer IP is assigned, so a pre-provisioned TLS Secret cannot match it — cert-manager must issue the certificate in-cluster for the derived <ip>.sslip.io host. Either enable cert-manager (publicTls.certManager.enabled=true with certManager.issuerRef.name), OR set publicTls.host to a domain you control and provide a matching publicTls.tlsSecretName, OR use the manual two-step (publicTls.autoSslipHost=false, then re-run with publicTls.host=<ip>.sslip.io and a matching cert)."
 
-  # (H) Positive: the auto-derive path renders when cert-manager IS on (with an
-  # issuerRef), because cert-manager can issue the cert for the derived host.
   - it: renders the Gateway on the auto-derive path when cert-manager is enabled
     template: templates/gateway.yaml
     documentSelector:
@@ -240,8 +199,6 @@ tests:
           path: spec.listeners[0].hostname
           pattern: "^pending\\.sslip\\.invalid$"
 
-  # (E) Bundled Keycloak client is direct-access only: the bootstrap Job sets
-  # standardFlowEnabled=false on both the create and the reconcile-update path.
   - it: bootstraps the bundled Keycloak client as direct-access only (standardFlowEnabled=false)
     template: templates/keycloak-bootstrap.yaml
     documentSelector:
@@ -259,8 +216,6 @@ tests:
           path: data["bootstrap.sh"]
           pattern: "standardFlowEnabled=false"
 
-  # The Job calls kubectl as its own ServiceAccount, so the chart-wide token
-  # opt-out must not remove its token (it would patch anonymously and fail).
   - it: keeps the reconcile Job's token when the chart-wide automount is off
     template: templates/sslip-reconcile-job.yaml
     documentSelector:
@@ -282,10 +237,6 @@ tests:
           path: spec.template.spec.automountServiceAccountToken
           value: true
 
-  # helm upgrade reverts the endpoint ConfigMap to the sentinel issuer and may roll
-  # the endpoint onto it, while the live-only rollout annotation survives. A stamp
-  # that only encodes the host is then unchanged and the pods keep the sentinel, so
-  # restoring the issuer must always restart the endpoint.
   - it: restarts the endpoint whenever it restores the issuer
     template: templates/sslip-reconcile-job.yaml
     documentSelector:

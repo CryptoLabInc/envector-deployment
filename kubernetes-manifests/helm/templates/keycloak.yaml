@@ -1,20 +1,7 @@
-{{- /* bundledKeycloak.enabled arrives as a string via Marketplace --set; compare
-       on toString so a schema "false" default renders nothing. */}}
 {{- if eq (toString .Values.bundledKeycloak.enabled) "true" }}
 {{- $kcName := printf "%s-keycloak" (include "envector-chart.fullname" .) -}}
 {{- $pgName := printf "%s-db" $kcName -}}
-{{- /* Effective public hostname for KC_HOSTNAME (the `iss` Keycloak stamps into
-       tokens). When publicTls is on, prefer publicTls.host so the issuer matches
-       the endpoint's ENVECTOR_AUTH_OIDC_ISSUER (configmap.yaml uses the same
-       public host); otherwise fall back to an explicit bundledKeycloak.hostname.
-       Empty -> relax hostnameStrict (internal-only eval). */}}
 {{- $hostname := .Values.bundledKeycloak.hostname | default "" -}}
-{{- /* Effective public host: operator-set publicTls.host, or the sslip.io
-       live-Gateway sslip.io host (or the sentinel on a first install) on the
-       one-click auto-derive path. The reconcile Job (sslip-reconcile-job.yaml)
-       sets KC_HOSTNAME on the LIVE Keycloak Deployment to the real <ip>.sslip.io
-       (triggering a rollout) once the LB IP exists, keeping the token `iss`
-       aligned with the endpoint issuer. */ -}}
 {{- $publicHost := include "envector-chart.publicTlsEffectiveHost" . -}}
 {{- if and (eq (toString .Values.publicTls.enabled) "true") $publicHost -}}
 {{- $hostname = $publicHost -}}
@@ -25,66 +12,19 @@ kind: Secret
 metadata:
   name: {{ $kcName }}-admin
   labels:
-    {{- /* OWNER-REF CARVE-OUT (coupled to the retain policy): the Marketplace
-           Application selects dependents by the bare `app: <fullname>` label with
-           addOwnerRef: true, so an Application delete GCs owner-referenced dependents
-           even when helm.sh/resource-policy: keep is set. This master-admin Secret is
-           kept alongside the retained PVC (the seeded master credential must survive
-           with the volume), so omit `app` when retained to keep it out of Application
-           ownership. When retain=false it is Helm/Application-managed and keeps `app`
-           so it is GC'd with the release (a fresh DB re-seeds a matching master). */}}
     {{- if eq (toString .Values.bundledKeycloak.postgres.storage.retain) "false" }}
     app: {{ include "envector-chart.fullname" . }}
     {{- end }}
     component: keycloak
     {{- include "envector-chart.labels" . | nindent 4 }}
-  {{- /* DATA-LOSS GUARD (coupled to the Keycloak DB PVC retain policy in
-         keycloak-postgres.yaml): `bootstrap-password` here is the MASTER-realm admin
-         credential, seeded ONCE via KC_BOOTSTRAP_ADMIN_PASSWORD on the first start
-         against an empty DB and then persisted INSIDE that database. It is init-only —
-         Keycloak never re-applies it. When the DB PVC is kept
-         (`helm.sh/resource-policy: keep`, gated on postgres.storage.retain) across a
-         `helm uninstall` or a temporary bundledKeycloak.enabled=false, this Secret —
-         under the same enable conditional — would otherwise be garbage-collected.
-         Re-enabling regenerates NEW Marketplace values, so the post-upgrade bootstrap
-         Job would try the master login with a bootstrap-password that no longer matches
-         the originally-seeded master admin in the retained DB, and the hook fails.
-         Annotate the Secret with the SAME keep policy, gated the SAME way as the PVC
-         (postgres.storage.retain != false), so the originally-seeded master credential
-         survives with the volume. With retain=false the PVC and this Secret are Helm-
-         managed and deleted together (safe: a fresh DB re-seeds a matching master). */}}
   {{- if ne (toString .Values.bundledKeycloak.postgres.storage.retain) "false" }}
   annotations:
     helm.sh/resource-policy: keep
   {{- end }}
 type: Opaque
 stringData:
-  {{- /* `user` = the MASTER-realm superuser username (KC_BOOTSTRAP_ADMIN_USERNAME)
-         AND the identity the post-upgrade bootstrap Job logs in with. Like
-         KC_BOOTSTRAP_ADMIN_PASSWORD it is INIT-ONLY: it names the master admin
-         created on the FIRST start against an empty DB and Keycloak does NOT rename
-         that persisted account afterward. So this value must be treated as SET-ONCE
-         — changing bundledKeycloak.adminUser on a later `helm upgrade` would point
-         the Job's master login at a username that never existed, the login fails,
-         and the post-upgrade hook is marked failed (identical failure mode to
-         rotating the bootstrap password). Rotate the realm-user password
-         (bundledKeycloak.adminPassword) instead; to change the master admin name,
-         rename it inside Keycloak first and only then update this value. */}}
   user: {{ .Values.bundledKeycloak.adminUser | default "admin" | quote }}
-  {{- /* `password` = the REALM envector-admin user's password. Rotatable: the
-         bootstrap Job re-sets that realm user's password from this value on every
-         run. NOT used for the master-realm login. */}}
   password: {{ required "bundledKeycloak.adminPassword is required when bundledKeycloak.enabled=true" .Values.bundledKeycloak.adminPassword | quote }}
-  {{- /* `bootstrap-password` = the MASTER-realm superuser password. This is what
-         KC_BOOTSTRAP_ADMIN_PASSWORD seeds on first start and what the bootstrap
-         Job logs in with. KC_BOOTSTRAP_ADMIN_PASSWORD is init-only (it only
-         creates the master admin against an EMPTY DB), so this credential must
-         stay STABLE across upgrades — decoupling it from the rotatable realm
-         `password` is what keeps a `helm upgrade` that rotates adminPassword from
-         breaking the Job's master login and failing the post-upgrade hook.
-         Defaults to adminPassword for single-value installs; set
-         bootstrapAdminPassword explicitly (and leave it fixed) to make realm-user
-         rotation safe. */}}
   bootstrap-password: {{ .Values.bundledKeycloak.bootstrapAdminPassword | default .Values.bundledKeycloak.adminPassword | quote }}
   email: {{ required "bundledKeycloak.adminEmail is required when bundledKeycloak.enabled=true (used to create the initial admin user)" .Values.bundledKeycloak.adminEmail | quote }}
 ---
@@ -107,16 +47,6 @@ spec:
       targetPort: 8080
 {{- if .Values.bundledKeycloak.externalService.enabled }}
 ---
-{{- /* SECURITY: this LoadBalancer forwards straight to Keycloak's plaintext HTTP
-       :8080 (KC_HTTP_ENABLED=true, no in-pod TLS). A PUBLIC L4 LB here would put
-       the admin password + issued bearer tokens on the cleartext Internet during
-       the password-grant login flow. So default to an INTERNAL load balancer
-       (GKE `networking.gke.io/load-balancer-type: "Internal"`), reachable only
-       from inside the VPC. For PUBLIC external access the TLS-terminated path is
-       the publicTls Gateway (gateway.yaml adds a Keycloak /realms HTTPRoute on the
-       public HTTPS host) — NOT this Service. externalService.internal=false is an
-       explicit opt-out that requires the operator to front the LB with their own
-       TLS; extra annotations can be supplied via externalService.annotations. */}}
 apiVersion: v1
 kind: Service
 metadata:
@@ -162,61 +92,13 @@ spec:
   template:
     metadata:
       annotations:
-        {{- /* Roll the pod when the admin Secret's IDENTITY fields (user/email)
-               change, so the Deployment re-reads the Secret on the next start.
-               NOTE: KC_BOOTSTRAP_ADMIN_USERNAME (`user`) is init-only — rolling the
-               pod does NOT rename an already-seeded master admin; `user` is
-               documented as SET-ONCE (see the admin Secret above and
-               bundledKeycloak.adminUser). `email` feeds the realm-user reconcile
-               the bootstrap Job runs on every upgrade. Deliberately hash user+email
-               but NOT any password:
-
-               MASTER vs REALM credential (decoupled): KC_BOOTSTRAP_ADMIN_USERNAME/
-               PASSWORD only create the master-realm superuser on the FIRST start
-               against an EMPTY database. With the persistent Postgres
-               (keycloak-postgres.yaml) the master admin then lives in the DB and is
-               NOT re-seeded on later starts. So the master bootstrap credential
-               (KC_BOOTSTRAP_ADMIN_PASSWORD) is sourced from the STABLE
-               `bootstrap-password` Secret key (bundledKeycloak.bootstrapAdminPassword,
-               set-once), which is ALSO what the post-upgrade bootstrap Job logs in
-               with — so the Job's master login keeps working across upgrades.
-               bundledKeycloak.adminPassword is a SEPARATE, rotatable credential used
-               only for the REALM envector-admin user's set-password; rotating it on a
-               `helm upgrade` re-sets that realm user's password WITHOUT touching
-               the master login, so it no longer fails the post-upgrade hook.
-
-               Hashing a password here would restart the pod to no effect (init-only),
-               so we hash the identity fields only (and NOT the whole rendered file —
-               that would self-reference this annotation and recurse). */}}
         checksum/admin-secret: {{ printf "%s|%s" (.Values.bundledKeycloak.adminUser | default "admin") (.Values.bundledKeycloak.adminEmail | default "") | sha256sum }}
-        {{- /* Roll the pod when the DB Secret's connection credentials change. Unlike
-               the admin bootstrap credential (init-only), KC_DB_USERNAME/KC_DB_PASSWORD
-               are read from the DB Secret via secretKeyRef and used by the RUNNING
-               process for every Postgres connection. Rotating
-               bundledKeycloak.postgres.password (per the runbook's ALTER ROLE + helm
-               upgrade flow) updates the Secret but does NOT restart Keycloak by itself,
-               so the live process keeps the stale password and later reconnects/pod
-               restarts fail against the changed role. Hash the DB credential material
-               the pod consumes (user + password + database) so a rotation rolls the
-               Deployment and the new pod reads the fresh Secret. Mirrors
-               checksum/admin-secret above. */}}
         checksum/db-secret: {{ printf "%s|%s|%s" (.Values.bundledKeycloak.postgres.user | default "keycloak") (.Values.bundledKeycloak.postgres.password | default "") (.Values.bundledKeycloak.postgres.database | default "keycloak") | sha256sum }}
       labels:
         app: {{ include "envector-chart.fullname" . }}
         component: keycloak
     spec:
-      {{- /* Use the chart's service account (same as every other workload) so the
-             pod inherits configured registry credentials / workload-identity policy
-             and is not rejected by clusters that disallow the default account. */}}
       serviceAccountName: {{ include "envector-chart.serviceAccountName" . }}
-      {{- /* Honor the chart-wide automount opt-out: when
-             serviceAccount.automountServiceAccountToken=false, do not mount an API
-             token into this pod. Without this pod-level override the pod falls back
-             to the ServiceAccount default and still receives a token. NOTE: use
-             `dig` (default true, honoring an explicit false) rather than
-             `| default true` — Sprig's default() treats a boolean false as empty
-             and would coerce an explicit false back to true, silently ignoring the
-             opt-out. */}}
       automountServiceAccountToken: {{ dig "automountServiceAccountToken" true .Values.serviceAccount }}
       {{- if .Values.imagePullSecrets }}
       imagePullSecrets:
@@ -228,16 +110,9 @@ spec:
         - name: keycloak
           image: "{{ .Values.bundledKeycloak.image.repository }}:{{ .Values.bundledKeycloak.image.tag }}"
           imagePullPolicy: {{ .Values.bundledKeycloak.image.pullPolicy }}
-          {{- /* 1000 is the keycloak uid in the Keycloak image. */}}
           {{- include "envector-chart.restrictedSecurityContext" 1000 | nindent 10 }}
-          {{- /* Production mode (`start`, not `start-dev`): assertions on a real
-                 DB + TLS/hostname config. TLS terminates upstream at the
-                 Gateway/ingress, so HTTP is enabled on the pod and proxy headers
-                 (X-Forwarded-*) are trusted to reconstruct the external URL. */}}
           args: ["start"]
           env:
-            # Keycloak 26 initial admin bootstrap (creates the master-realm admin
-            # on first start against an empty DB).
             - name: KC_BOOTSTRAP_ADMIN_USERNAME
               valueFrom:
                 secretKeyRef:
@@ -247,11 +122,7 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: {{ $kcName }}-admin
-                  # STABLE master-realm bootstrap credential (decoupled from the
-                  # rotatable realm-user `password`). Init-only, so it must not
-                  # change across upgrades — see bootstrapAdminPassword in values.
                   key: bootstrap-password
-            # Persistent Postgres (production mode forbids the in-memory H2 dev DB).
             - name: KC_DB
               value: postgres
             - name: KC_DB_URL_HOST
@@ -268,33 +139,11 @@ spec:
                 secretKeyRef:
                   name: {{ $pgName }}
                   key: POSTGRES_PASSWORD
-            # Proxy / hostname. TLS terminates upstream (Gateway/ingress); the pod
-            # serves plaintext HTTP and trusts X-Forwarded-* to build public URLs.
             - name: KC_PROXY_HEADERS
               value: xforwarded
             - name: KC_HTTP_ENABLED
               value: "true"
             {{- if $hostname }}
-            {{- /* ISSUER SCHEME CONSISTENCY: KC_HOSTNAME is pinned to https://<host>
-                   (a full URL — required by hostname-v2 once KC_HOSTNAME_ADMIN is set,
-                   see below), so Keycloak stamps the token `iss` as
-                   https://<host>/realms/<realm>, matching the fixed https issuer the
-                   endpoint (configmap.yaml) validates. TLS must terminate in front of
-                   Keycloak so external clients actually reach it over https:
-                     - publicTls Gateway ($hostname = publicTls.host): TLS-terminated
-                       at the Gateway; clients reach https://<host>. MATCHES.
-                     - bundledKeycloak.hostname fronted by YOUR OWN https ingress/proxy:
-                       also matches, as long as it forwards X-Forwarded-Proto=https
-                       (KC_PROXY_HEADERS=xforwarded, set below, honors it).
-                   Do NOT expose this host over plaintext http — e.g. hitting the
-                   chart's externalService LB directly at http://<host>:8080 (that LB
-                   terminates NO TLS). Because iss is now the fixed https://<host>,
-                   tokens are still minted as https, but a plaintext client cannot
-                   complete the OIDC flow the endpoint expects. So when you set
-                   bundledKeycloak.hostname WITHOUT publicTls, you MUST front Keycloak
-                   with HTTPS (own proxy); prefer the publicTls Gateway for a turnkey
-                   https path. The plaintext externalService LB is for internal/VPC
-                   access, not for minting the externally-validated https issuer. */}}
             {{- /* KC_HOSTNAME MUST be a full URL (scheme://host), not a bare host,
                    whenever KC_HOSTNAME_ADMIN is also set (below). Keycloak 26
                    hostname-v2 verifies that both `hostname` and `hostname-admin`
@@ -332,13 +181,9 @@ spec:
             - name: KC_HOSTNAME_ADMIN
               value: "http://localhost:8080"
             {{- else }}
-            {{- /* No fixed public hostname yet (e.g. internal-only eval): relax
-                   hostnameStrict so Keycloak accepts requests on the cluster
-                   Service DNS name used for the internal JWKS fetch. */}}
             - name: KC_HOSTNAME_STRICT
               value: "false"
             {{- end }}
-            # Enable the management health/metrics listener (port 9000 in KC26).
             - name: KC_HEALTH_ENABLED
               value: "true"
           ports:

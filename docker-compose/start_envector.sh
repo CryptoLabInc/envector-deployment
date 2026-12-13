@@ -342,7 +342,6 @@ if [[ ! -d "$COMPOSE_DIR" ]]; then
   exit 1
 fi
 
-# The audit service authorizes export principals against Keycloak.
 if "$AUDIT"; then KEYCLOAK=true; fi
 if "$KMS" && "$KMS_BAO"; then
   echo "Select one KMS secret manager: --kms or --kms-bao." >&2
@@ -361,18 +360,19 @@ fi
 if [[ -n "${LOG_FILE:-}" && "${LOG_FILE}" != /* ]]; then
   LOG_FILE="${ORIG_PWD}/${LOG_FILE}"
 fi
-# Keyed to the compose project, not the log path, so any cwd or --log-file finds it.
 LOG_PID_FILE="${TMPDIR:-/tmp}/envector-log-pipeline-$(id -u)-$(printf '%s|%s' "$PROJECT" "${PROJECT_DIR:-$COMPOSE_DIR}" | md5sum | cut -c1-16).pid"
 
-# Kill a previously started log pipeline (whole process group: compose logs | tr | sed).
-# The pid file path is on the leader's command line, so a stale pid file whose PGID has
-# been reused by an unrelated process cannot make us kill that process.
+is_project_log_pipeline() {
+  local pgid="$1"
+  [[ "$pgid" =~ ^[0-9]+$ ]] \
+     && ps -o args= -p "$pgid" 2>/dev/null | grep -qF -- "$LOG_PID_FILE"
+}
+
 stop_log_pipeline() {
   [[ -f "$LOG_PID_FILE" ]] || return 0
   local pgid
   pgid=$(cat "$LOG_PID_FILE" 2>/dev/null || true)
-  if [[ "$pgid" =~ ^[0-9]+$ ]] \
-     && ps -o args= -p "$pgid" 2>/dev/null | grep -qF -- "$LOG_PID_FILE"; then
+  if is_project_log_pipeline "$pgid"; then
     kill -- "-${pgid}" 2>/dev/null || true
   fi
   rm -f "$LOG_PID_FILE"
@@ -395,8 +395,6 @@ else
   fi
 fi
 
-# Keycloak runs in its own compose project, so an env file that still names it as keycloak:8080 would leave
-# token checks without keys; the services reach it through the host.
 if ! "$DOWN" && "$KEYCLOAK"; then
   stale="$({ printf '%s\n' "${ENV_OVERRIDES[@]:-}"; [[ ! -f "$ENV_FILE" ]] || cat "$ENV_FILE"; } \
     | sed -nE 's/^[[:space:]]*([A-Z0-9_]+)=["'"'"']?(.*\/\/)?keycloak:8080.*/\1/p' | sort -u | tr '\n' ' ')"
@@ -406,8 +404,6 @@ if ! "$DOWN" && "$KEYCLOAK"; then
   fi
 fi
 
-# The KMS compose files read only HE_KMS_* names, and an env file copied from an old .env.example still names the
-# KMS images from before the control/crypto rename; either would start a KMS that is not the configured one.
 if ! "$DOWN" && { "$KMS" || "$KMS_BAO"; }; then
   old_names="$({ printf '%s\n' "${ENV_OVERRIDES[@]:-}"; [[ ! -f "$ENV_FILE" ]] || cat "$ENV_FILE"; env; } \
     | sed -nE 's/^[[:space:]]*(ENVECTOR_KMS_[A-Z0-9_]+)=.*/\1/p' | sort -u | tr '\n' ' ')"
@@ -432,7 +428,6 @@ if ! "$DOWN" && { "$KMS" || "$KMS_BAO"; }; then
   done
 fi
 
-# A relative HE_KMS_COMPOSE_DIR is taken from where the script was started, like --env-file.
 HE_KMS_COMPOSE_DIR="${HE_KMS_COMPOSE_DIR:-}"
 if [[ -n "$HE_KMS_COMPOSE_DIR" && "$HE_KMS_COMPOSE_DIR" != /* ]]; then HE_KMS_COMPOSE_DIR="${ORIG_PWD}/${HE_KMS_COMPOSE_DIR}"; fi
 if ! "$DOWN" && ! "$CONFIG_MODE" && ! "$DRY_RUN" && { "$KMS" || "$KMS_BAO"; } \
@@ -513,7 +508,6 @@ fi
 
 compose_args+=( -f "${COMPOSE_DIR}/docker-compose.infra.yml" )
 
-# --- Optional service overlays (CA, auth, audit) ---
 # On teardown, pull in every optional overlay so a bare `--down` removes the
 # full stack. Missing files are skipped (see add_overlay below), so this stays
 # safe for partial checkouts.
@@ -624,8 +618,6 @@ if "$DRY_RUN"; then
   exit 0
 fi
 
-# Build the base `docker compose ...` invocation (compose files + env-file + project)
-# into the global COMPOSE_BASE array, shared by the post-scale pin step and log tailer.
 build_compose_base() {
   COMPOSE_BASE=( docker compose "${compose_args[@]}" )
   if "$USE_ENV_FILE"; then COMPOSE_BASE+=( --env-file "$ENV_FILE" ); fi
@@ -633,7 +625,6 @@ build_compose_base() {
   if [[ -n "$PROJECT" ]]; then COMPOSE_BASE+=( -p "$PROJECT" ); fi
 }
 
-# --- KMS and Keycloak: compose projects of their own, up before envector and down after it ---
 KMS_STATE_DIR="${COMPOSE_DIR}/.kms"
 env_file_args=()
 if "$USE_ENV_FILE"; then env_file_args=( --env-file "$ENV_FILE" ); fi
@@ -645,8 +636,6 @@ with_overrides() {
     "$@"
   )
 }
-# The KMS project keeps its own env file, so the HE_KMS_* settings and PULL_POLICY of this one reach it as
-# environment, resolved by compose's own interpolation.
 kms_settings() {
   local keys k tmp
   [[ -f "$ENV_FILE" ]] || return 0
@@ -666,7 +655,6 @@ kms_stack() {
   settings="$(kms_settings)" || { echo "Could not resolve the HE_KMS_* settings of $ENV_FILE" >&2; return 1; }
   (
     while IFS= read -r kv; do [[ -z "$kv" ]] || export "$kv"; done <<<"$settings"
-    # A Vault choice in the env file would override the OpenBao defaults --kms-bao gets from kms_stack.sh.
     if "$KMS_BAO"; then
       image="${HE_KMS_SM_IMAGE:-}"; image="${image##*/}"
       if [[ "${HE_KMS_SECRET_BACKEND:-}" == vault || "$image" == vault || "$image" == vault:* || "${HE_KMS_SM_BIN:-}" == vault ]]; then
@@ -699,8 +687,6 @@ fi
 
 if ! "$DOWN" && ! "$CONFIG_MODE"; then
   if "$KEYCLOAK"; then
-    # Without KMS, envector's own realm envector; with KMS, the KMS's realm he-kms, which the seed makes
-    # (seed_local_keycloak_users.sh --kms) and envector shares.
     kc_realm=envector kc_args=()
     if "$KMS" || "$KMS_BAO"; then
       kc_realm=he-kms kc_args=(--no-import)
@@ -709,8 +695,6 @@ if ! "$DOWN" && ! "$CONFIG_MODE"; then
         exit 1
       }
     fi
-    # The seed and token scripts read KEYCLOAK_REALM from the env file, so it must name this realm.
-    # Compose reads KEYCLOAK_REALM=he-kms, "he-kms" and 'he-kms' alike.
     env_realm="$(sed -nE "s/^[[:space:]]*KEYCLOAK_REALM=[\"']?([^\"'[:space:]#]*).*/\\1/p" "$ENV_FILE" | tail -n1)"
     if [[ -n "$env_realm" && "$env_realm" != "$kc_realm" ]]; then
       echo "Set KEYCLOAK_REALM=${kc_realm} in ${ENV_FILE}: enVector alone uses its realm envector, with --kms the KMS realm he-kms" >&2
@@ -826,7 +810,6 @@ if ! "$DOWN" && ! "$CONFIG_MODE" && ! "$NO_LOG_FILE"; then
         > "$log_file"
     ' bash "$LOG_PID_FILE" "$LOG_FILE" "${log_cmd[@]}" </dev/null >/dev/null 2>&1 &
   )
-  # The pid file is written by the detached pipeline, so give it a moment to appear.
   for _ in $(seq 20); do
     [[ -s "$LOG_PID_FILE" ]] && break
     sleep 0.1

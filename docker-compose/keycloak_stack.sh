@@ -42,7 +42,6 @@ while [[ $# -gt 0 ]]; do
 done
 [[ -n "${PROJECT}" ]] || die "--project is required"
 
-# The realm import is bind-mounted relative to this variable (docker-compose.keycloak.yml).
 export START_ENVECTOR_COMPOSE_DIR="${COMPOSE_DIR}"
 compose() {
   docker compose --project-directory "${ROOT_DIR}" ${ENV_ARGS[@]+"${ENV_ARGS[@]}"} -p "${PROJECT}" \

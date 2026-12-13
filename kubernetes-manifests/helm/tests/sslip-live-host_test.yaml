@@ -28,8 +28,6 @@ kubernetesProvider:
           - {name: http, protocol: HTTP}
           - {name: https, protocol: HTTPS, hostname: 34-111-254-150.sslip.io}
 tests:
-  # helm upgrade on the auto sslip path: the live Gateway already carries the host the reconcile Job wrote, so
-  # every consumer renders it and Helm's 3-way merge has nothing to revert.
   - it: reuses the live Gateway https listener hostname in KC_HOSTNAME
     template: templates/keycloak.yaml
     documentSelector:
@@ -87,7 +85,6 @@ kubernetesProvider:
           - {name: http, protocol: HTTP}
           - {name: https, protocol: HTTPS, hostname: evil.example.com}
 tests:
-  # lookup data is cluster data: a hostname outside .sslip.io is ignored.
   - it: falls back to the sentinel when the live hostname is not an sslip.io name
     template: templates/keycloak.yaml
     documentSelector:

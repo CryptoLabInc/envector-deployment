@@ -241,6 +241,10 @@ networkPolicy:
 
 Install the KMS separately using its distribution. For a development Keycloak instance, run `keycloak/keycloak_stack.sh up --namespace <namespace>-keycloak`. Use `--no-import` when the KMS seed provisions the realm.
 
+## Changing the bundled Keycloak administrator role
+
+The bootstrap Job reconciles the three built-in roles and the roles listed in the current capability policy. When changing `bundledKeycloak.initialAdminRole`, keep the previous custom role in the policy until the Job has revoked it from the managed account. Verify the role mapping before removing the old policy entry. The Job leaves roles outside that set untouched.
+
 ## Notes
 - backend waits for external storage and compute to be reachable before starting.
 - endpoint waits for backend and orchestrator to be reachable before starting.

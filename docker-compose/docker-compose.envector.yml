@@ -81,13 +81,6 @@ services:
       retries: 12
       start_period: 30s
 
-  # One-shot: applies the schema migrations before the backend and orchestrator
-  # start. A production deployment applies them beforehand with a migration Job
-  # or a DBA, and this step then finds the schema up to date. The migrate command
-  # retries the connection, so it also waits for an external database, which
-  # docker-compose.infra.yml's metadatadb wait does not cover. No restart: a
-  # failure after that is deterministic, and a restart would leave the services
-  # waiting.
   metadatadb-migrate:
     image: "${ENVECTOR_BACKEND_IMAGE_NAME:-envector-backend}:${ENVECTOR_BACKEND_TAG:-latest}"
     pull_policy: "${PULL_POLICY:-always}"
@@ -132,13 +125,11 @@ services:
       ENVECTOR_CLEANUP_GRACE_PERIOD: "${ENVECTOR_CLEANUP_GRACE_PERIOD:-5m}"
       VCT_CAPACITY: "${VCT_CAPACITY:-4096}"
       VCT_CENTROID_REORDER_ENABLED: "${VCT_CENTROID_REORDER_ENABLED:-true}"
-      # Count cap on shards one LoadIndex loads at once; the backend memory budget bounds them separately
       ENVECTOR_LOAD_INDEX_SHARD_CONCURRENCY: "${ENVECTOR_LOAD_INDEX_SHARD_CONCURRENCY:-8}"
       # Single-insert accumulator rotation threshold
       ENVECTOR_SINGLE_INSERT_MERGE_THRESHOLD: "${ENVECTOR_SINGLE_INSERT_MERGE_THRESHOLD:-1024}"
     restart: on-failure:10
     healthcheck:
-      # Leader-only init and VCT restore keep the backend unready longest; start_period only masks failures.
       test: ["CMD", "/envector-backend", "healthcheck"]
       interval: 5s
       timeout: 5s

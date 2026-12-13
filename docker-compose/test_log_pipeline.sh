@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Self-check: the log pipeline is tracked per compose project and killed by --down.
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -29,7 +28,6 @@ STUB
 chmod +x "$tmp/docker"
 : > "$tmp/.env"
 
-# Each run uses a different --log-file: cleanup must still find the previous pipeline.
 run() {
   PATH="$tmp:$PATH" START_ENVECTOR_ENABLE_PREFLIGHTS=false START_ENVECTOR_REQUIRE_LICENSE=false \
   START_ENVECTOR_CHECK_DOCKERHUB=false START_ENVECTOR_PROMPT_VERSION=false \
@@ -54,7 +52,6 @@ sleep 0.5; kill -0 -- "-$second" 2>/dev/null && fail "--down left pipeline runni
 run testproj --no-log-file >/dev/null
 [[ -e "$PF" ]] && fail "--no-log-file started a pipeline"
 
-# A stale pid file whose PGID now belongs to something else must not be killed.
 run testproj --log-file "$tmp/five.log" >/dev/null
 sleep 120 & victim=$!
 echo "$victim" > "$PF"
@@ -62,7 +59,6 @@ run testproj --down >/dev/null
 kill -0 "$victim" 2>/dev/null || fail "stale pid file killed an unrelated process"
 kill "$victim" 2>/dev/null || true
 
-# Without --log-file the default path carries the compose project name.
 out=$(cd "$tmp" && run demoproj)
 case "$out" in *docker-logs-demoproj.log*) ;; *) fail "default log path lacks the project name" ;; esac
 

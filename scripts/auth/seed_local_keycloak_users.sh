@@ -368,7 +368,6 @@ print(json.dumps({
 ' "$password_value"
 }
 
-# json_kms_profile REALM_FILE: the KMS seed's --profile for envector: envector-cli and the client scopes it names.
 json_kms_profile() {
   if [[ "$json_backend" == "jq" ]]; then
     jq -c '[.clients[] | select(.clientId == "envector-cli")] as $c
@@ -623,7 +622,6 @@ ensure_realm_role() {
   fi
 }
 
-# tenant_group T: the id of /tenants/T, made with tenant_id=T if missing.
 tenant_group() {
   local gid parent
   gid="\$("\$KC" get "group-by-path/tenants/\$1" -r "\$realm" --fields id --format csv --noquotes 2>/dev/null | tail -n1)"
@@ -634,8 +632,6 @@ tenant_group() {
   printf '%s\n' "\$gid"
 }
 
-# ensure_user USERNAME EMAIL FIRST LAST PRINCIPAL ENVECTOR_ROLES KMS_ROLES TENANT: envector's roles are realm roles, the KMS
-# roles client roles of he-kms (the KMS role model). A tenant account is in /tenants/TENANT, a global one (no tenant_id) for TENANT "-".
 ensure_user() {
   local username="\$1" email="\$2" first="\$3" last="\$4" principal="\$5" roles_csv="\$6" kms_csv="\$7" tenant="\${8:-\$default_tenant}"
   local uid
@@ -674,19 +670,15 @@ ensure_user() {
     gid="\$(tenant_group "\$tenant")"
     "\$KC" update "users/\$uid/groups/\$gid" -r "\$realm" -s realm="\$realm" -s userId="\$uid" -s groupId="\$gid" -n >/dev/null
   else
-    # A global KMS account is also in its role's group (/system-admin, /security, /system-auditor), which KMS checks.
     for role in "\${kms_roles[@]}"; do
       gid="\$("\$KC" get "group-by-path/\$role" -r "\$realm" --fields id --format csv --noquotes 2>/dev/null | tail -n1)"
       [[ -z "\$gid" ]] || "\$KC" update "users/\$uid/groups/\$gid" -r "\$realm" -s realm="\$realm" -s userId="\$uid" -s groupId="\$gid" -n >/dev/null
     done
   fi
-  # An envector-only account (no KMS role) is in /envector-users, whose members the security account manages.
   if [[ -z "\$kms_csv" && -n "\$roles_csv" ]]; then
     gid="\$(group_id envector-users)"
     "\$KC" update "users/\$uid/groups/\$gid" -r "\$realm" -s realm="\$realm" -s userId="\$uid" -s groupId="\$gid" -n >/dev/null
   fi
-  # envector's admin group, through which Keycloak lets the security account manage envector's users. It is not
-  # KMS's /security, whose members a KMS system-admin chooses.
   if [[ ",\$roles_csv," == *,security,* ]]; then
     gid="\$(group_id envector-security)"
     "\$KC" update "users/\$uid/groups/\$gid" -r "\$realm" -s realm="\$realm" -s userId="\$uid" -s groupId="\$gid" -n >/dev/null
@@ -697,21 +689,15 @@ group_id() {
   "\$KC" get "group-by-path/\$1" -r "\$realm" --fields id --format csv --noquotes | tail -n1
 }
 
-# kc_create_new PATH JSON: create that leaves an existing object (409) as it is.
 kc_create_new() {
   local out
   out="\$("\$KC" create "\$1" -r "\$realm" -f - <<<"\$2" 2>&1)" || grep -qiE '409|conflict|already exists' <<<"\$out" || { echo "\$out" >&2; exit 1; }
 }
 
-# The KMS roles and their attributes come from the realm file; only envector's own are made here if missing.
 for role in security ops app; do
   ensure_realm_role "\$role"
 done
 
-# No person holds realm-admin: with it, an account could give itself a KMS role or rewrite one around KMS
-# (the KMS role model). The security account manages the members of /envector-users and gives them envector's roles,
-# nothing else (the realm file also gives /envector-security query-users, which lists only the users it may see). The
-# admin-permissions client takes no import, so the permissions are made here.
 az="clients/\$("\$KC" get clients -r "\$realm" -q clientId=admin-permissions --fields id --format csv --noquotes | head -n1)/authz/resource-server"
 role_ids=""
 for role in security ops app; do
@@ -723,8 +709,6 @@ kc_create_new "\$az/permission/scope" "{\"name\":\"envector-roles\",\"resourceTy
 # Keycloak maps a role only with map-roles on the user as well; envector-roles keeps that to envector's three.
 kc_create_new "\$az/permission/scope" "{\"name\":\"envector-role-mapping\",\"resourceType\":\"Users\",\"scopes\":[\"map-roles\"],\"policies\":[\"envector-user-managers\"]}"
 
-# envector's own realm (without KMS; --kms takes the Admin API path).
-# Every account is in a tenant (/tenants/<t>): the audit service reads only the token's tenant and refuses a token without one.
 ensure_user security security@example.com Security Admin - security ""
 ensure_user ops ops@example.com Ops Operator - ops ""
 ensure_user app app@example.com App User - app ""
@@ -735,7 +719,6 @@ ensure_user audit-exporter audit-exporter@example.com Audit Exporter - audit-exp
 echo "Seeded Keycloak users in realm '\$realm' using bootstrap admin '${admin_user}'."
 echo "envector user management: security (password: \$pw)"
 
-# Keycloak's bootstrap admin is temporary; see the same step in the REST path below.
 if [[ "${keep_bootstrap_admin}" != true ]]; then
   admin_json="\$("\$KC" get users -r master -q username="${admin_user}" -q exact=true -q briefRepresentation=false)"
   admin_id="\$(grep -o '"id" *: *"[^"]*"' <<<"\$admin_json" | head -n1 | sed 's/.*"\([^"]*\)"\$/\1/')"
@@ -750,11 +733,8 @@ EOF
 }
 
 ! "$key_deleter" || "$kms" || { echo "--key-deleter needs --kms: key-deleter is a KMS role" >&2; exit 1; }
-# CI makes and drops keys on every run: there the app accounts always get key-deleter, so no run leaves keys behind.
 if "$kms" && [[ "${GITHUB_ACTIONS:-}" == true ]]; then key_deleter=true; fi
 
-# With KMS the realm is the KMS's: its seed makes he-kms from the KMS's default realm file, with its accounts, and
-# adds envector-cli and its client scopes; the rest of envector's part is added below.
 if "$kms"; then
   [[ -n "${HE_KMS_ROLES_CLIENT_SECRET:-}" ]] || { echo "--kms needs HE_KMS_ROLES_CLIENT_SECRET, the secret the KMS uses" >&2; exit 1; }
   [[ -n "$kms_address" && -f "$kms_cacert" ]] ||
@@ -848,7 +828,6 @@ kc_delete() {
     "${admin_api}${path}" >/dev/null
 }
 
-# kc_post_new PATH PAYLOAD: POST that leaves an existing object (409) as it is.
 kc_post_new() {
   local code
   code="$(curl "${curl_no_fail[@]}" -o /dev/null -w '%{http_code}' -X POST \
@@ -919,7 +898,6 @@ sync_envector_roles() {
   done < <(json_string_array_lines "$desired_roles_json")
 }
 
-# sync_kms_roles USER CSV: the user's he-kms client roles become CSV.
 sync_kms_roles() {
   local user_id="$1" desired_json rc current role_name
   desired_json="$(json_csv_to_array "$2")"
@@ -937,8 +915,6 @@ sync_kms_roles() {
   done < <(json_string_array_lines "$desired_json")
 }
 
-# ensure_user USERNAME EMAIL FIRST LAST PRINCIPAL ENVECTOR_ROLES KMS_ROLES [TENANT]: envector's roles are realm roles,
-# the KMS roles client roles of he-kms (the KMS role model).
 ensure_user() {
   local username="$1"
   local email="$2"
@@ -970,12 +946,9 @@ ensure_user() {
   kc_put "/users/${user_id}/reset-password" "$(json_make_password_payload "$user_password")"
   sync_envector_roles "$user_id" "$desired_roles_csv"
   ! "$kms" || sync_kms_roles "$user_id" "$kms_roles_csv"
-  # The tenant is the group /tenants/<t>: its tenant_id attribute becomes the token's tenant_id claim (the KMS role model).
-  # "-" is a global account (system-admin, security), which carries no tenant_id.
   if [[ "$user_tenant_id" != - ]]; then
     kc_put "/users/${user_id}/groups/$(ensure_tenant_group "$user_tenant_id")" "{}"
   else
-    # A global KMS account is also in its role's group (/system-admin, /security, /system-auditor), which KMS checks.
     local role gid
     IFS=, read -ra roles <<<"$kms_roles_csv"
     for role in ${roles[@]+"${roles[@]}"}; do
@@ -983,12 +956,9 @@ ensure_user() {
       [[ -z "$gid" ]] || kc_put "/users/${user_id}/groups/${gid}" "{}"
     done
   fi
-  # An envector-only account (no KMS role) is in /envector-users, whose members the security account manages.
   if [[ -z "$kms_roles_csv" && -n "$desired_roles_csv" ]]; then
     kc_put "/users/${user_id}/groups/$(json_get_field "$(kc_get "/group-by-path/envector-users")" "id")" "{}"
   fi
-  # envector's admin group, through which Keycloak lets the security account manage envector's users. It is not
-  # KMS's /security, whose members a KMS system-admin chooses.
   if [[ ",${desired_roles_csv}," == *,security,* ]]; then
     kc_put "/users/${user_id}/groups/$(json_get_field "$(kc_get "/group-by-path/envector-security")" "id")" "{}"
   fi
@@ -996,9 +966,6 @@ ensure_user() {
   printf '%s\n' "$user_id"
 }
 
-# ensure_kms_rekeyer: the tenant role rekeyer, key.rekey alone, so the seeded app accounts can rekey without
-# tenant-manager. Roles are added through the KMS role API with the security account, which checks the caller holds
-# every capability it puts in and records the change (the KMS role model §4).
 ensure_kms_rekeyer() {
   local token code
   token="$(json_get_field "$(curl "${curl_common[@]}" -X POST "${base_url}/realms/${realm}/protocol/openid-connect/token" \
@@ -1010,9 +977,6 @@ ensure_kms_rekeyer() {
   [[ "$code" == 200 ]] || { echo "The KMS refused the role rekeyer (HTTP ${code}) at https://${kms_address}" >&2; exit 1; }
 }
 
-# wait_kms_key_deleter: the role API answers 200 even when the KMS failed to read the roles again, so the seed asks the
-# KMS for the app account's capabilities until key.delete shows, and fails if it does not within the timeout. A token
-# carrying a role the KMS does not know makes it read the roles again, at most every 30s.
 wait_kms_key_deleter() {
   local token caps deadline=$((SECONDS + timeout_seconds + 30))
   while :; do
@@ -1026,9 +990,6 @@ wait_kms_key_deleter() {
   done
 }
 
-# ensure_kms_key_deleter: the tenant role key-deleter, key.delete alone, so the seeded app accounts can delete the keys
-# their tests make. No default role holds key.delete and the KMS role API cannot add it (the caller must hold it), so
-# the bootstrap admin makes it in Keycloak, as the KMS role model says for a key-deletion role.
 ensure_kms_key_deleter() {
   local client role='{"name":"key-deleter","description":"Deletes the tenant keys (development and test seed accounts only)","attributes":{"account_type":["tenant"],"capabilities":["key.delete"]}}'
   client="$(ensure_client_id he-kms)"
@@ -1046,8 +1007,6 @@ ensure_tenant_group() {
   printf '%s\n' "$gid"
 }
 
-# envector's roles and groups: in envector's realm file already, and added to the KMS's realm he-kms (--kms). The
-# security account lists users (query-users of /envector-security); Keycloak shows it only those it may view.
 ensure_realm_role security >/dev/null
 ensure_realm_role ops >/dev/null
 ensure_realm_role app >/dev/null
@@ -1058,10 +1017,6 @@ rm_id="$(ensure_client_id realm-management)"
 kc_post "/groups/$(json_get_field "$(kc_get "/group-by-path/envector-security")" "id")/role-mappings/clients/${rm_id}" \
   "$(json_wrap_array "$(kc_get "/clients/${rm_id}/roles/query-users")")"
 
-# No person holds realm-admin: with it, an account could give itself a KMS role or rewrite one around KMS
-# (the KMS role model). The security account manages the members of /envector-users and gives them envector's roles,
-# nothing else (the realm file also gives /envector-security query-users, which lists only the users it may see). The
-# admin-permissions client takes no import, so the permissions are made here.
 ensure_envector_user_permissions() {
   local az group_id users_id role_ids="" role
   az="/clients/$(ensure_client_id admin-permissions)/authz/resource-server"
@@ -1078,13 +1033,10 @@ ensure_envector_user_permissions() {
 }
 ensure_envector_user_permissions
 
-# The KMS's own accounts (system-admin, system-auditor, tenant-a-manager, tenant-a-user) come from the KMS seed.
 if "$kms"; then
   ensure_user "security" "security@example.com" "Security" "Admin" "-" "security" "security" "-" >/dev/null
   app_kms_roles="key-operator,decryptor,rekeyer"
   if "$key_deleter"; then
-    # Made in Keycloak before the role API call below, which makes the KMS read the roles again, so the KMS knows
-    # key-deleter when the seed ends.
     ensure_kms_key_deleter
     app_kms_roles+=",key-deleter"
   fi
@@ -1095,7 +1047,6 @@ if "$kms"; then
   ensure_user "app-b" "app-b@example.com" "App" "UserB" "-" "app" "$app_kms_roles" "tenant-b" >/dev/null
   ! "$key_deleter" || wait_kms_key_deleter
 else
-  # Every account is in a tenant (/tenants/<t>): the audit service reads only the token's tenant and refuses a token without one.
   ensure_user "security" "security@example.com" "Security" "Admin" "-" "security" "" >/dev/null
   ensure_user "ops" "ops@example.com" "Ops" "Operator" "-" "ops" "" >/dev/null
   ensure_user "app" "app@example.com" "App" "User" "-" "app" "" >/dev/null

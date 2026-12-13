@@ -2,8 +2,6 @@ suite: schema migration init containers
 set:
   compute.license.createSecret: false
 tests:
-  # The image tag is the schema version, so each init container must run its
-  # pod's own image with that service's schema setting.
   - it: runs the backend image's migrate command with the backend's database settings
     template: templates/backend-deployment.yaml
     set:
@@ -49,8 +47,6 @@ tests:
             secretRef:
               name: RELEASE-NAME-envector-chart-db-secret
 
-  # The service checks the schema its extraEnv selects, so the migration must
-  # apply that one; otherwise the service stops on an unversioned schema.
   - it: applies the backend's extraEnv database overrides
     template: templates/backend-deployment.yaml
     set:
@@ -101,7 +97,6 @@ tests:
           path: spec.template.metadata.annotations["traffic.sidecar.istio.io/excludeOutboundPorts"]
           value: "5432"
 
-  # Both services must migrate and query the same schema.
   - it: gives the orchestrator the backend's schema
     template: templates/configmap.yaml
     set:

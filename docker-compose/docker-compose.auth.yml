@@ -1,5 +1,3 @@
-# docker-compose.auth.yml -- token auth on envector-endpoint against the Keycloak project keycloak_stack.sh starts.
-# Keycloak runs in another project, so the keys come through the host; the issuer stays the URL clients use.
 services:
   envector-endpoint:
     extra_hosts:

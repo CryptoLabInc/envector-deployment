@@ -66,7 +66,6 @@ issuer_base="${KEYCLOAK_HOSTNAME:-http://localhost:${node_port}}"
 previous="$(k get configmap keycloak-hostname --ignore-not-found -o jsonpath='{.data.KC_HOSTNAME}')"
 k create configmap keycloak-hostname --from-literal=KC_HOSTNAME="${issuer_base}" \
   --dry-run=client -o yaml | k apply -f - >/dev/null
-# A running pod keeps the environment it started with.
 [[ -z "${previous}" || "${previous}" == "${issuer_base}" ]] || k rollout restart deployment/keycloak >/dev/null
 k rollout status deployment/keycloak --timeout=600s >/dev/null \
   || die "Keycloak did not become ready; see: kubectl -n ${NS} logs deployment/keycloak"

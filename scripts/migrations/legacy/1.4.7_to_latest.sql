@@ -50,20 +50,12 @@ CREATE TABLE IF NOT EXISTS centroid_orders (
         ON UPDATE CASCADE ON DELETE CASCADE
 );
 
--- Retrieval mode and labels of an index (hybrid retrieval). An existing index
--- is a vector index without labels, which the defaults give it.
 ALTER TABLE indexes ADD COLUMN IF NOT EXISTS retrieval_mode VARCHAR(10) NOT NULL DEFAULT 'vector';
 ALTER TABLE indexes ADD COLUMN IF NOT EXISTS tokenizer_label VARCHAR(256) NOT NULL DEFAULT '';
 ALTER TABLE indexes ADD COLUMN IF NOT EXISTS embedding_label VARCHAR(256) NOT NULL DEFAULT '';
--- BM25 statistics of a hybrid index (hybrid design §4.4). A vector index and
--- every existing index keep 0.
 ALTER TABLE indexes ADD COLUMN IF NOT EXISTS fts_n_live BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE indexes ADD COLUMN IF NOT EXISTS fts_sum_doc_len BIGINT NOT NULL DEFAULT 0;
 
--- rekey_checkpoints: the objects an index rekey sent to shaper (replica, before
--- sending) and has rewritten in place onto the new key (done), so a rekey
--- re-issued after a restart skips the done ones and resends the rest to the
--- same replica. Rows go with the commit.
 CREATE TABLE IF NOT EXISTS rekey_checkpoints (
     request_id text        NOT NULL,
     object_key text        NOT NULL,
@@ -73,9 +65,6 @@ CREATE TABLE IF NOT EXISTS rekey_checkpoints (
     PRIMARY KEY (request_id, object_key)
 );
 
--- rekey_run: the key rekey in progress, at most one (slot is always 1), from its
--- start until its old key retires. Until it ends, a rekey of any other key pair
--- is refused, so A→B finishes before B→C starts.
 CREATE TABLE IF NOT EXISTS rekey_run (
     slot       integer     NOT NULL PRIMARY KEY,
     old_key_id text        NOT NULL,
@@ -85,7 +74,6 @@ CREATE TABLE IF NOT EXISTS rekey_run (
     rekey_metadata boolean DEFAULT false NOT NULL,
     created_at timestamptz NOT NULL
 );
--- A rekey_run made by an earlier script lacks the rekey choices.
 ALTER TABLE rekey_run ADD COLUMN IF NOT EXISTS skip_fhe boolean DEFAULT false NOT NULL;
 ALTER TABLE rekey_run ADD COLUMN IF NOT EXISTS rekey_metadata boolean DEFAULT false NOT NULL;
 COMMIT;

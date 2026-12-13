@@ -1,12 +1,3 @@
-{{- /* Dedicated persistent Postgres for the bundled Keycloak.
-       Keycloak production mode (start, not start-dev) REQUIRES an external
-       database — the in-memory H2 dev DB is not allowed. This is separate from
-       the enVector metadata DB (embedded-postgres.yaml) so Keycloak's realm /
-       users / clients survive pod restarts independently.
-
-       bundledKeycloak.enabled arrives as a string via Marketplace --set (see
-       skus/README "the boolean seam"), so gate on toString == "true" — an
-       explicit "false" string must render nothing. */}}
 {{- if eq (toString .Values.bundledKeycloak.enabled) "true" }}
 {{- $kcName := printf "%s-keycloak" (include "envector-chart.fullname" .) -}}
 {{- $pgName := printf "%s-db" $kcName -}}
@@ -16,34 +7,11 @@ kind: Secret
 metadata:
   name: {{ $pgName }}
   labels:
-    {{- /* OWNER-REF CARVE-OUT (coupled to the retain policy): the Marketplace
-           Application (deployment/marketplace/gcp/templates/application.yaml) sets
-           addOwnerRef: true and selects dependents by the bare `app: <fullname>`
-           label, so an Application delete garbage-collects everything carrying it —
-           overriding helm.sh/resource-policy: keep. Omit the `app` label on the
-           RETAINED Secret so it is NOT an Application dependent and survives an
-           Application-driven delete alongside the kept PVC. The component +
-           app.kubernetes.io/* labels stay for humans/tooling. When retain=false the
-           Secret is Helm/Application-managed and gets the `app` label so it is GC'd
-           with the release. */}}
     {{- if eq (toString .Values.bundledKeycloak.postgres.storage.retain) "false" }}
     app: {{ include "envector-chart.fullname" . }}
     {{- end }}
     component: keycloak-db
     {{- include "envector-chart.labels" . | nindent 4 }}
-  {{- /* DATA-LOSS GUARD (coupled to the PVC retain policy below): this Secret holds
-         POSTGRES_PASSWORD, the credential for the DB role initialized INSIDE the
-         retained PVC's data directory on first init. That password is baked into the
-         persisted role and is NOT re-applied on later starts. When the PVC is kept
-         (`helm.sh/resource-policy: keep`) across a `helm uninstall` or a temporary
-         bundledKeycloak.enabled=false, this Secret — gated on the same conditional —
-         would otherwise be garbage-collected. Re-enabling then regenerates a NEW
-         POSTGRES_PASSWORD (e.g. Marketplace GENERATED_PASSWORD) that no longer matches
-         the role in the retained data dir, so Keycloak cannot connect to its preserved
-         database. Annotate the Secret with the SAME keep policy, gated the SAME way as
-         the PVC (storage.retain != false), so the credential survives alongside the
-         volume it unlocks. With retain=false both the PVC and this Secret are Helm-
-         managed and deleted together (safe: a fresh init generates a matching pair). */}}
   {{- if ne (toString .Values.bundledKeycloak.postgres.storage.retain) "false" }}
   annotations:
     helm.sh/resource-policy: keep
@@ -59,45 +27,11 @@ kind: PersistentVolumeClaim
 metadata:
   name: {{ $pgName }}
   labels:
-    {{- /* OWNER-REF CARVE-OUT (coupled to the retain policy below): the Marketplace
-           Application selects dependents by the bare `app: <fullname>` label with
-           addOwnerRef: true, so an Application delete GCs owner-referenced dependents
-           even when helm.sh/resource-policy: keep is set. Omit `app` on the RETAINED
-           PVC so it is NOT an Application dependent and the Keycloak DB volume
-           survives an Application-driven delete. When retain=false the PVC is
-           Helm/Application-managed and keeps `app` so it is GC'd with the release. */}}
     {{- if eq (toString .Values.bundledKeycloak.postgres.storage.retain) "false" }}
     app: {{ include "envector-chart.fullname" . }}
     {{- end }}
     component: keycloak-db
     {{- include "envector-chart.labels" . | nindent 4 }}
-  {{- /* DATA-LOSS GUARD: this PVC holds ALL bundled-Keycloak state (realm, users,
-         client, roles). Because the whole manifest is gated on
-         bundledKeycloak.enabled, a `helm upgrade` that temporarily flips bundled
-         Keycloak OFF — or a `helm uninstall` — would otherwise delete this PVC and
-         drop the IdP database, so re-enabling starts from an empty realm and every
-         previously issued identity is gone. Annotate the PVC with
-         `helm.sh/resource-policy: keep` (default) so Helm never garbage-collects it
-         on disable/uninstall.
-
-         RETENTION SCOPE (do not overstate): the reattach is AUTOMATIC only for
-         disable/upgrade within the SAME still-installed release — flip
-         bundledKeycloak.enabled OFF then ON via `helm upgrade` and this PVC is
-         reused transparently. A full `helm uninstall` (or Marketplace Application
-         delete) ORPHANS the PVC: it outlives the release with stale
-         meta.helm.sh/release-* ownership annotations, and a later `helm install`
-         does NOT auto-adopt it (a fresh install can even fail with "invalid
-         ownership metadata"). Restoring kept state after uninstall requires the
-         MANUAL adoption steps in the runbook (reuse the same release name,
-         relabel/re-annotate the PVC + paired Secrets to the new release, and pass
-         the original master-admin and Postgres passwords). "Survives uninstall" !=
-         "reinstall just works".
-
-         The PVC has to be removed by hand (`kubectl delete pvc {{ $pgName }}`) only
-         when you genuinely want a clean slate. Set
-         bundledKeycloak.postgres.storage.retain=false to opt OUT and let Helm
-         manage (and thus delete) the PVC — do that only if you have an external
-         backup/export of the Keycloak DB. */}}
   {{- if ne (toString .Values.bundledKeycloak.postgres.storage.retain) "false" }}
   annotations:
     helm.sh/resource-policy: keep
@@ -141,8 +75,6 @@ metadata:
 spec:
   replicas: 1
   strategy:
-    {{- /* Recreate, not RollingUpdate: a single RWO PVC cannot be mounted by an
-           old + new pod simultaneously, so a rolling update would deadlock. */}}
     type: Recreate
   selector:
     matchLabels:
@@ -154,18 +86,7 @@ spec:
         app: {{ include "envector-chart.fullname" . }}
         component: keycloak-db
     spec:
-      {{- /* Use the chart's service account (consistent with every other workload)
-             so this pod is not rejected by clusters that disallow the default
-             account and inherits any configured registry/workload policy. */}}
       serviceAccountName: {{ include "envector-chart.serviceAccountName" . }}
-      {{- /* Honor the chart-wide automount opt-out: when
-             serviceAccount.automountServiceAccountToken=false, do not mount an API
-             token into this pod. Without this pod-level override the pod falls back
-             to the ServiceAccount default and still receives a token. NOTE: use
-             `dig` (default true, honoring an explicit false) rather than
-             `| default true` — Sprig's default() treats a boolean false as empty
-             and would coerce an explicit false back to true, silently ignoring the
-             opt-out. */}}
       automountServiceAccountToken: {{ dig "automountServiceAccountToken" true .Values.serviceAccount }}
       {{- if .Values.imagePullSecrets }}
       imagePullSecrets:

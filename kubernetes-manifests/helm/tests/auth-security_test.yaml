@@ -6,7 +6,6 @@ templates:
   - templates/keycloak-postgres.yaml
   - templates/gateway.yaml
 tests:
-  # --- Finding 1: capability policy must reject policies that normalize to empty ---
   - it: rejects a capabilityPolicyJson whose only capabilities are unrecognized
     template: templates/configmap.yaml
     set:
@@ -31,7 +30,6 @@ tests:
     asserts:
       - failedTemplate: {}
 
-  # The endpoint trims role keys and drops blank ones, so a blank role grants nothing.
   - it: rejects a policy whose only role key is blank
     template: templates/configmap.yaml
     set:
@@ -71,10 +69,6 @@ tests:
       - notFailedTemplate: {}
 
   - it: leaves the capability policy EMPTY on the external-OIDC path (endpoint uses its built-in default)
-    # External OIDC (no bundled Keycloak): an empty capabilityPolicyJson must render
-    # an empty env var so the endpoint keeps its built-in security/ops/app default.
-    # Forcing the envector_* default here would break a pre-existing external-OIDC
-    # deploy whose tokens carry the legacy security/ops/app roles.
     template: templates/configmap.yaml
     documentSelector:
       path: metadata.name
@@ -90,9 +84,6 @@ tests:
           value: ""
 
   - it: injects the envector_* default policy on the BUNDLED-Keycloak path
-    # Bundled Keycloak issues envector_reader/writer/admin roles, which the
-    # endpoint's built-in default does not recognize, so this path MUST inject the
-    # envector_* -> capability mapping (scoped to bundled only).
     template: templates/configmap.yaml
     documentSelector:
       path: metadata.name
@@ -108,7 +99,6 @@ tests:
           path: data.ENVECTOR_AUTH_CAPABILITY_POLICY_JSON
           value: '{"role_capabilities":{"envector_admin":["read","write","owner_bypass"],"envector_writer":["read","write"],"envector_reader":["read"]}}'
 
-  # --- Finding 2: master bootstrap credential decoupled from the rotatable realm password ---
   - it: publishes a separate bootstrap-password Secret key for the master login
     template: templates/keycloak.yaml
     documentSelector:
@@ -190,10 +180,6 @@ tests:
                 name: RELEASE-NAME-envector-chart-keycloak-admin
                 key: bootstrap-password
 
-  # --- Round-14 finding: create a custom initialAdminRole before granting it ---
-  # NOTE (round-15): a custom initialAdminRole now requires a matching
-  # capabilityPolicyJson (fail-closed at render, see round-15 finding 1); supply one
-  # so this test still exercises the realm role-creation loop for the custom role.
   - it: creates a custom initialAdminRole in the realm before granting it (default admin still created)
     template: templates/keycloak-bootstrap.yaml
     documentSelector:
@@ -207,17 +193,13 @@ tests:
       bundledKeycloak.initialAdminRole: my_custom_role
       endpoint.auth.capabilityPolicyJson: '{"role_capabilities":{"my_custom_role":["read","write","owner_bypass"]}}'
     asserts:
-      # The role-creation loop iterates the three managed roles PLUS ${INITIAL_ROLE}.
       - matchRegex:
           path: data["bootstrap.sh"]
           pattern: 'for role in envector_reader envector_writer envector_admin "\$\{INITIAL_ROLE\}"; do'
-      # And it guards each create on an existence check (idempotent), then grants
-      # INITIAL_ROLE via add-roles — which can only succeed if the role now exists.
       - matchRegex:
           path: data["bootstrap.sh"]
           pattern: 'add-roles -r \$\{REALM\} \\\n +--uid \$\{USER_UUID\} --rolename \$\{INITIAL_ROLE\}'
 
-  # --- Round-14 finding: managed-admin username lookup must be exact ---
   - it: looks up the managed admin user with an exact username query
     template: templates/keycloak-bootstrap.yaml
     documentSelector:
@@ -229,22 +211,14 @@ tests:
       bundledKeycloak.adminPassword: realm-pw
       bundledKeycloak.postgres.password: pg-pw
     asserts:
-      # Both `get users` lookups must pin the query with exact=true so a username
-      # that merely CONTAINS the admin local-part is never fuzzy-matched.
       - matchRegex:
           path: data["bootstrap.sh"]
           pattern: '-q username=\$\{USERNAME\} -q exact=true'
-      # The old, fuzzy form (no exact=true) must be gone.
       - notMatchRegex:
           path: data["bootstrap.sh"]
           pattern: '-q username=\$\{USERNAME\} --fields id'
 
-  # --- Round-15 finding 1: reject a custom initialAdminRole without a matching policy ---
   - it: fails when a custom initialAdminRole is set but no capabilityPolicyJson maps it (empty-policy branch)
-    # With an empty capabilityPolicyJson the chart injects a default that maps ONLY
-    # envector_reader/writer/admin. A custom initialAdminRole would carry no
-    # capability in that default -> the bootstrap-created admin is locked out. Fail
-    # closed at render.
     template: templates/configmap.yaml
     set:
       compute.license.token: dummy
@@ -259,9 +233,6 @@ tests:
             bundledKeycloak.initialAdminRole="my_custom_role" is a custom role, but endpoint.auth.capabilityPolicyJson is empty so the chart injects a default policy that maps ONLY envector_reader/envector_writer/envector_admin. The bootstrap Job grants the initial admin exactly "my_custom_role", which the default policy never maps to any capability -> the endpoint rejects every token it issues as an invalid role and the one-click bundled-auth install is locked out. Either set bundledKeycloak.initialAdminRole to one of envector_reader/envector_writer/envector_admin, or supply an endpoint.auth.capabilityPolicyJson that grants "my_custom_role" a capability.
 
   - it: allows a custom initialAdminRole WHEN a capabilityPolicyJson grants it (allowed path)
-    # A custom role is permitted only alongside a policy that maps it; the operator
-    # policy is then honored verbatim (validateBundledAdminRole confirms the role is
-    # granted).
     template: templates/configmap.yaml
     documentSelector:
       path: metadata.name
@@ -281,7 +252,6 @@ tests:
           value: '{"role_capabilities":{"my_custom_role":["read","write","owner_bypass"]}}'
 
   - it: still accepts a built-in initialAdminRole on the empty-policy branch
-    # Sanity: the three built-ins must NOT trip the fail-closed guard.
     template: templates/configmap.yaml
     documentSelector:
       path: metadata.name
@@ -299,13 +269,7 @@ tests:
           path: data.ENVECTOR_AUTH_CAPABILITY_POLICY_JSON
           value: '{"role_capabilities":{"envector_admin":["read","write","owner_bypass"],"envector_writer":["read","write"],"envector_reader":["read"]}}'
 
-  # --- Round-15 finding 2: revoke loop reconciles the FULL managed role set (built-ins + policy roles) ---
   - it: revokes stale custom roles on downgrade by iterating MANAGED_ROLES (not just the built-ins)
-    # When two custom roles both appear in the capability policy (the allowed
-    # custom-role path), MANAGED_ROLES must include them so a downgrade from one to
-    # the other actually strips the old custom privilege. The revoke loop iterates
-    # ${MANAGED_ROLES}, and MANAGED_ROLES is rendered with the built-ins PLUS every
-    # policy role.
     template: templates/keycloak-bootstrap.yaml
     documentSelector:
       path: kind
@@ -318,18 +282,15 @@ tests:
       bundledKeycloak.initialAdminRole: custom_reader
       endpoint.auth.capabilityPolicyJson: '{"role_capabilities":{"custom_admin":["read","write","owner_bypass"],"custom_reader":["read"]}}'
     asserts:
-      # The revoke loop iterates the rendered MANAGED_ROLES var, not the hardcoded three.
       - matchRegex:
           path: data["bootstrap.sh"]
           pattern: 'for managed_role in \$\{MANAGED_ROLES\}; do'
-      # MANAGED_ROLES must contain the built-ins AND both custom policy roles.
       - matchRegex:
           path: data["bootstrap.sh"]
           pattern: 'MANAGED_ROLES="envector_reader envector_writer envector_admin[^"]*custom_admin'
       - matchRegex:
           path: data["bootstrap.sh"]
           pattern: 'MANAGED_ROLES="[^"]*custom_reader'
-      # The old hardcoded-three revoke loop must be gone.
       - notMatchRegex:
           path: data["bootstrap.sh"]
           pattern: 'for managed_role in envector_reader envector_writer envector_admin; do'
@@ -349,12 +310,6 @@ tests:
           path: data["bootstrap.sh"]
           pattern: 'MANAGED_ROLES="envector_reader envector_writer envector_admin"'
 
-  # --- Round-17 finding: bootstrap applies the SAME defaults the ConfigMap uses
-  #     when rolesClaim / initialAdminRole are set to an EMPTY STRING. Otherwise a
-  #     blank value would write an empty role-claim mapper (claim.name="") or run
-  #     `add-roles --rolename ""` (aborting the hook), while the endpoint ConfigMap
-  #     silently falls back to envector_roles / envector_admin — a mismatch that
-  #     denies every authenticated call. ---
   - it: defaults blank rolesClaim / initialAdminRole to envector_roles / envector_admin in the bootstrap
     template: templates/keycloak-bootstrap.yaml
     documentSelector:
@@ -365,19 +320,15 @@ tests:
       bundledKeycloak.adminEmail: admin@example.com
       bundledKeycloak.adminPassword: realm-pw
       bundledKeycloak.postgres.password: pg-pw
-      # Direct helm --set can blank these; the bootstrap must NOT propagate empty.
       bundledKeycloak.rolesClaim: ""
       bundledKeycloak.initialAdminRole: ""
     asserts:
-      # ROLES_CLAIM must fall back to envector_roles (matches configmap.yaml).
       - matchRegex:
           path: data["bootstrap.sh"]
           pattern: 'ROLES_CLAIM="envector_roles"'
-      # INITIAL_ROLE must fall back to envector_admin (matches configmap.yaml).
       - matchRegex:
           path: data["bootstrap.sh"]
           pattern: 'INITIAL_ROLE="envector_admin"'
-      # A blank must never reach the script (no empty-quoted assignment for either).
       - notMatchRegex:
           path: data["bootstrap.sh"]
           pattern: 'ROLES_CLAIM=""'
@@ -385,7 +336,6 @@ tests:
           path: data["bootstrap.sh"]
           pattern: 'INITIAL_ROLE=""'
 
-  # --- Finding 3: bundled Keycloak external LB is internal by default ---
   - it: annotates the external Keycloak LB as internal by default
     template: templates/keycloak.yaml
     documentSelector:
@@ -423,13 +373,7 @@ tests:
       - notExists:
           path: metadata.annotations["networking.gke.io/load-balancer-type"]
 
-  # --- Finding 4: endpoint issuer honors bundledKeycloak.hostname independent of externalService ---
   - it: sets KC_HOSTNAME (scheme-qualified) from bundledKeycloak.hostname even when externalService is off
-    # keycloak.yaml stamps KC_HOSTNAME for ANY non-empty hostname; the endpoint
-    # issuer must agree, so it too must honor hostname without externalService.
-    # KC_HOSTNAME must be a full https:// URL because KC_HOSTNAME_ADMIN is set
-    # (Keycloak 26 hostname-v2 requires hostname to be a full URL once
-    # hostname-admin is configured).
     template: templates/keycloak.yaml
     documentSelector:
       path: kind
@@ -446,7 +390,6 @@ tests:
           content:
             name: KC_HOSTNAME
             value: https://kc.example.com
-      # And KC_HOSTNAME_ADMIN is present, which is what mandates the full URL.
       - contains:
           path: spec.template.spec.containers[0].env
           content:
@@ -454,9 +397,6 @@ tests:
             value: http://localhost:8080
 
   - it: renders KC_HOSTNAME as a full https URL on the publicTls path
-    # Round-13 finding 1: hostname-v2 rejects startup config when hostname is a
-    # bare host but hostname-admin is a URL. publicTls.host must yield
-    # https://<host> so the pod's config is accepted.
     template: templates/keycloak.yaml
     documentSelector:
       path: kind
@@ -498,7 +438,6 @@ tests:
           path: data.ENVECTOR_AUTH_OIDC_ISSUER
           value: https://kc.example.com/realms/envector
 
-  # --- Finding (round 10): do not publish the Keycloak admin console publicly ---
   - it: the public Keycloak HTTPRoute routes the OIDC paths but NOT /admin
     template: templates/gateway.yaml
     documentSelector:
@@ -513,7 +452,6 @@ tests:
       bundledKeycloak.adminPassword: realm-pw
       bundledKeycloak.postgres.password: pg-pw
     asserts:
-      # OIDC/token-flow prefixes are present, scoped to the APP realm (NOT bare /realms).
       - contains:
           path: spec.rules[0].matches
           content:
@@ -532,26 +470,22 @@ tests:
             path:
               type: PathPrefix
               value: /js
-      # The bare /realms prefix (which would also publish /realms/master) is NOT used.
       - notContains:
           path: spec.rules[0].matches
           content:
             path:
               type: PathPrefix
               value: /realms
-      # Admin console/REST is NOT routed on the public Gateway.
       - notContains:
           path: spec.rules[0].matches
           content:
             path:
               type: PathPrefix
               value: /admin
-      # Exactly three prefixes remain (realms/<realm>, resources, js).
       - lengthEqual:
           path: spec.rules[0].matches
           count: 3
 
-  # --- Round-14 finding: the public Keycloak route follows a custom realm name ---
   - it: scopes the public Keycloak route to a custom bundledKeycloak.realm
     template: templates/gateway.yaml
     documentSelector:
@@ -573,7 +507,6 @@ tests:
             path:
               type: PathPrefix
               value: /realms/acme
-      # Still never the master realm or the bare /realms prefix.
       - notContains:
           path: spec.rules[0].matches
           content:
@@ -587,11 +520,7 @@ tests:
               type: PathPrefix
               value: /realms/master
 
-  # --- Round-13 finding 2: HTTP health check must not default to "/" (404) ---
   - it: defaults the endpoint HTTP health probe to /health/ready (not "/")
-    # The endpoint HTTP health server serves /health/live and /health/ready but has no
-    # "/" handler, so "/" 404s and GKE marks the backend unhealthy. The default
-    # requestPath must be /health/ready when HTTP checks are enabled.
     template: templates/gateway.yaml
     documentSelector:
       path: metadata.name
@@ -633,11 +562,7 @@ tests:
           path: spec.default.config.httpHealthCheck.requestPath
           value: /health/live
 
-  # --- Round-15 finding 3: TCP Keycloak health check defaults to the SERVING port ---
   - it: defaults the TCP Keycloak health check to the serving port (8080), not the management port (9000)
-    # The TCP fallback exists for when the management port (9000) is unreachable by
-    # the GKE checker, so a TCP probe against 9000 defeats the purpose. With no
-    # explicit port override the TCP branch must probe the Keycloak SERVING port.
     template: templates/gateway.yaml
     documentSelector:
       path: metadata.name
@@ -663,9 +588,6 @@ tests:
           value: 9000
 
   - it: TCP Keycloak health check probes the container port, not the Service port
-    # A GKE HealthCheckPolicy probes the Pod IP directly, so the TCP fallback must
-    # target the fixed container port (8080) the pod exposes — NOT a remapped
-    # Service port. Overriding service.port must NOT move the probe off 8080.
     template: templates/gateway.yaml
     documentSelector:
       path: metadata.name
@@ -686,9 +608,6 @@ tests:
           value: 8080
 
   - it: honors an explicit healthCheck.port override on the TCP branch (differs from management default)
-    # An operator who explicitly sets a TCP probe port other than 9000 gets it
-    # verbatim; only the inherited 9000 management default is treated as "no TCP
-    # override".
     template: templates/gateway.yaml
     documentSelector:
       path: metadata.name
@@ -709,8 +628,6 @@ tests:
           value: 8443
 
   - it: keeps the HTTP Keycloak health check on the management port (9000)
-    # The HTTP branch is unchanged: it must still probe the dedicated management
-    # readiness endpoint on 9000 /health/ready.
     template: templates/gateway.yaml
     documentSelector:
       path: metadata.name
@@ -755,7 +672,6 @@ tests:
           path: spec.template.spec.containers[0].securityContext.runAsUser
           value: 999
 
-  # --- Finding (round 10): preserve the Keycloak DB PVC on disable/uninstall ---
   - it: annotates the Keycloak DB PVC with helm.sh/resource-policy keep by default
     template: templates/keycloak-postgres.yaml
     documentSelector:
@@ -786,7 +702,6 @@ tests:
       - notExists:
           path: metadata.annotations["helm.sh/resource-policy"]
 
-  # --- Finding (round 10): bundled custom policy must grant the bootstrapped admin role ---
   - it: fails when a bundled custom capability policy omits the bootstrapped admin role
     template: templates/configmap.yaml
     set:
@@ -795,7 +710,6 @@ tests:
       bundledKeycloak.adminEmail: admin@example.com
       bundledKeycloak.adminPassword: realm-pw
       bundledKeycloak.postgres.password: pg-pw
-      # Valid legacy security/ops/app mapping — but it does NOT grant envector_admin.
       endpoint.auth.capabilityPolicyJson: '{"role_capabilities":{"security":["read"],"ops":["read","write"],"app":["read","write","owner_bypass"]}}'
     asserts:
       - failedTemplate:
@@ -837,11 +751,7 @@ tests:
           path: data.ENVECTOR_AUTH_CAPABILITY_POLICY_JSON
           value: '{"role_capabilities":{"envector_writer":["read","write"]}}'
 
-  # --- Round 11: pin the principal claim to the bundled mapper ---
   - it: pins ENVECTOR_AUTH_PRINCIPAL_CLAIM to principal_id on the bundled path even when a BYO principalClaim is set
-    # A leftover endpoint.auth.principalClaim (mutable username/email) from a prior
-    # external-OIDC config must NOT leak into the bundled branch — the bundled
-    # principal_id mapper emits an immutable subject the endpoint binds ownership to.
     template: templates/configmap.yaml
     documentSelector:
       path: metadata.name
@@ -858,10 +768,7 @@ tests:
           path: data.ENVECTOR_AUTH_PRINCIPAL_CLAIM
           value: principal_id
 
-  # --- Round 11: whitespace-only capabilityPolicyJson is treated as unset ---
   - it: falls back to the bundled default when capabilityPolicyJson is whitespace-only
-    # A whitespace-only value is truthy to Helm but trims to empty in the endpoint;
-    # it must NOT take the custom branch (which would suppress the bundled default).
     template: templates/configmap.yaml
     documentSelector:
       path: metadata.name
@@ -879,8 +786,6 @@ tests:
           value: '{"role_capabilities":{"envector_admin":["read","write","owner_bypass"],"envector_writer":["read","write"],"envector_reader":["read"]}}'
 
   - it: renders an empty capability policy on the external-OIDC path when capabilityPolicyJson is whitespace-only
-    # External OIDC: whitespace-only must render an empty env var (built-in default),
-    # not run validation on whitespace.
     template: templates/configmap.yaml
     documentSelector:
       path: metadata.name
@@ -896,10 +801,7 @@ tests:
           path: data.ENVECTOR_AUTH_CAPABILITY_POLICY_JSON
           value: ""
 
-  # --- Round 11: blank audience entries in a native list are fail-closed ---
   - it: fails closed when allowedAudiences is a native list of only blank entries
-    # [""] has length 1 but joins to an empty env var -> the endpoint would SKIP `aud`
-    # validation. The guard must compact blanks and treat [""] as unset.
     template: templates/configmap.yaml
     set:
       compute.license.token: dummy
@@ -913,8 +815,6 @@ tests:
             endpoint.auth.enabled=true but endpoint.auth.allowedAudiences is empty. The endpoint only validates the token `aud` claim when at least one allowed audience is configured; with none it SKIPS audience validation, so any token signed by the configured IdP with an accepted role — including one issued for a different client on the same IdP — is accepted. Set endpoint.auth.allowedAudiences to the audience(s) your tokens carry (e.g. envector-api), or enable bundledKeycloak (which sets the audience automatically).
 
   - it: drops blank entries from a mixed native allowedAudiences list
-    # ["", "envector-api"] must render just "envector-api", never a leading empty
-    # audience that would slip past the join.
     template: templates/configmap.yaml
     documentSelector:
       path: metadata.name
@@ -931,13 +831,7 @@ tests:
           path: data.ENVECTOR_AUTH_ALLOWED_AUDIENCES
           value: envector-api
 
-  # --- Round 12: separator-only comma-STRING audience is fail-closed ---
   - it: fails closed when allowedAudiences is a comma-only string
-    # The Marketplace path passes allowedAudiences as a comma-separated STRING. A
-    # separator-only value like "," is non-empty after a whitespace-only trim but
-    # ParseAllowedAudiences splits on commas and normalizes it to NO audiences ->
-    # the endpoint would SKIP `aud` validation. The guard must split/compact the
-    # string and treat "," as unset.
     template: templates/configmap.yaml
     set:
       compute.license.token: dummy
@@ -950,7 +844,6 @@ tests:
             endpoint.auth.enabled=true but endpoint.auth.allowedAudiences is empty. The endpoint only validates the token `aud` claim when at least one allowed audience is configured; with none it SKIPS audience validation, so any token signed by the configured IdP with an accepted role — including one issued for a different client on the same IdP — is accepted. Set endpoint.auth.allowedAudiences to the audience(s) your tokens carry (e.g. envector-api), or enable bundledKeycloak (which sets the audience automatically).
 
   - it: fails closed when allowedAudiences is a whitespace-and-separator-only string
-    # " , " (spaces around a lone comma) must also compact to no audiences.
     template: templates/configmap.yaml
     set:
       compute.license.token: dummy
@@ -963,8 +856,6 @@ tests:
             endpoint.auth.enabled=true but endpoint.auth.allowedAudiences is empty. The endpoint only validates the token `aud` claim when at least one allowed audience is configured; with none it SKIPS audience validation, so any token signed by the configured IdP with an accepted role — including one issued for a different client on the same IdP — is accepted. Set endpoint.auth.allowedAudiences to the audience(s) your tokens carry (e.g. envector-api), or enable bundledKeycloak (which sets the audience automatically).
 
   - it: compacts a mixed comma-STRING audience to the clean value
-    # "  , envector-api ,,api2 " must render "envector-api,api2" — trimmed, blanks
-    # dropped, never a separator-only or leading-empty value.
     template: templates/configmap.yaml
     documentSelector:
       path: metadata.name
@@ -979,7 +870,6 @@ tests:
           path: data.ENVECTOR_AUTH_ALLOWED_AUDIENCES
           value: envector-api,api2
 
-  # --- Round 11: DB credential Secret retained with the PVC ---
   - it: annotates the Keycloak DB credential Secret with helm.sh/resource-policy keep by default
     template: templates/keycloak-postgres.yaml
     documentSelector:
@@ -1010,7 +900,6 @@ tests:
       - notExists:
           path: metadata.annotations["helm.sh/resource-policy"]
 
-  # --- Round 11: master admin Secret retained with the PVC ---
   - it: annotates the Keycloak master admin Secret with helm.sh/resource-policy keep by default
     template: templates/keycloak.yaml
     documentSelector:
@@ -1041,9 +930,6 @@ tests:
       - notExists:
           path: metadata.annotations["helm.sh/resource-policy"]
 
-  # --- Round 12: retained state carved out of Marketplace Application ownerRef ---
-  # The Application selects dependents by the bare `app` label; retained objects must
-  # OMIT it so an Application delete does not GC them despite resource-policy: keep.
   - it: omits the app owner-selection label on the retained Keycloak DB PVC
     template: templates/keycloak-postgres.yaml
     documentSelector:
@@ -1121,7 +1007,6 @@ tests:
           path: metadata.labels.app
           value: RELEASE-NAME-envector-chart
 
-  # --- Round 12: DB Secret change rolls the Keycloak Deployment (checksum/db-secret) ---
   - it: stamps a checksum/db-secret annotation on the Keycloak pod template
     template: templates/keycloak.yaml
     documentSelector:
@@ -1152,12 +1037,6 @@ tests:
           path: spec.template.metadata.annotations["checksum/db-secret"]
           value: 829baff49df2f8433d173b12a3d861a7cd85ce407549b5028b4b41c230965510
 
-  # --- Bundled-Keycloak pods honor the chart-wide automount opt-out ---
-  # When serviceAccount.automountServiceAccountToken=false, the bundled Keycloak
-  # Deployment, its Postgres Deployment, and the bootstrap Job must each set the
-  # pod-level automountServiceAccountToken=false (like every other workload pod);
-  # otherwise they fall back to the ServiceAccount default and still get an API
-  # token mounted.
   - it: sets automountServiceAccountToken=false on the bundled Keycloak Deployment pod
     template: templates/keycloak.yaml
     documentSelector:
@@ -1206,8 +1085,6 @@ tests:
           path: spec.template.spec.automountServiceAccountToken
           value: false
 
-  # Default (automount unset) leaves the pod-level field truthy on all three
-  # bundled-Keycloak pods (mirrors `| default true` on the workload templates).
   - it: defaults automountServiceAccountToken=true on the bundled Keycloak Deployment pod
     template: templates/keycloak.yaml
     documentSelector:
@@ -1223,7 +1100,6 @@ tests:
           path: spec.template.spec.automountServiceAccountToken
           value: true
 
-  # --- publicTls Gateway has no IAP: a Google issuer plus defaultRole would admit any Google ID token ---
   - it: refuses publicTls with a Google issuer and a defaultRole (the Gateway has no IAP)
     template: templates/gateway.yaml
     set:

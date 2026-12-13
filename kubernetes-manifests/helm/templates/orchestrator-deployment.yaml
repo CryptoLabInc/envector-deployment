@@ -4,7 +4,6 @@
 {{- $embeddedMinio := eq (toString .Values.embeddedMinio.enabled) "true" }}
 {{- $metadatadbMigrate := include "envector-chart.metadatadbMigrate" . }}
 {{- $orchestratorLeaderOnlyHA := and (eq $electionBackend "k8s-lease") (gt (int (.Values.orchestrator.replicas | default 1)) 1) }}
-{{- /* default applies per key, so a partial override can break the ordering the orchestrator checks at startup. */ -}}
 {{- $leaseDurationSeconds := int (.Values.orchestrator.election.leaseDurationSeconds | default 15) }}
 {{- $renewDeadlineSeconds := int (.Values.orchestrator.election.renewDeadlineSeconds | default 10) }}
 {{- $retryPeriodSeconds := int (.Values.orchestrator.election.retryPeriodSeconds | default 2) }}

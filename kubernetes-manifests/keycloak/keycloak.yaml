@@ -1,6 +1,3 @@
-# A development Keycloak and its Postgres, applied by keycloak_stack.sh with the ConfigMaps keycloak-realms and
-# keycloak-hostname (KC_HOSTNAME, the token issuer) and the Secret keycloak-admin. Keycloak is the one service of
-# this namespace other namespaces and the SDK may reach; its Postgres takes only Keycloak.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -81,7 +78,6 @@ spec:
       containers:
         - name: keycloak
           image: quay.io/keycloak/keycloak:26.8.2
-          # Production mode on Postgres, so the realms survive a restart; the import is skipped once they exist.
           args: [start, --import-realm]
           envFrom:
             - configMapRef:
@@ -110,7 +106,6 @@ spec:
           configMap:
             name: keycloak-realms
 ---
-# Every pod: no ingress, egress to the cluster DNS only; the policies below add each component's peers.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
