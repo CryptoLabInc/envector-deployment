@@ -82,7 +82,7 @@ USAGE
 
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 COMPOSE_DIR="${START_ENVECTOR_COMPOSE_DIR:-$script_dir}"
-REPO_ROOT="${START_ENVECTOR_REPO_ROOT:-$(cd "${script_dir}/../.." && pwd)}"
+REPO_ROOT="${START_ENVECTOR_REPO_ROOT:-$(cd "${script_dir}/.." && pwd)}"
 ORIG_PWD="$(pwd)"
 PROJECT_DIR="${START_ENVECTOR_PROJECT_DIR:-}"
 
@@ -433,10 +433,10 @@ if ! "$DOWN" && { "$KMS" || "$KMS_BAO"; }; then
 fi
 
 # A relative HE_KMS_COMPOSE_DIR is taken from where the script was started, like --env-file.
-HE_KMS_COMPOSE_DIR="${HE_KMS_COMPOSE_DIR:-${REPO_ROOT}/deployment/docker-compose}"
-[[ "$HE_KMS_COMPOSE_DIR" == /* ]] || HE_KMS_COMPOSE_DIR="${ORIG_PWD}/${HE_KMS_COMPOSE_DIR}"
+HE_KMS_COMPOSE_DIR="${HE_KMS_COMPOSE_DIR:-}"
+if [[ -n "$HE_KMS_COMPOSE_DIR" && "$HE_KMS_COMPOSE_DIR" != /* ]]; then HE_KMS_COMPOSE_DIR="${ORIG_PWD}/${HE_KMS_COMPOSE_DIR}"; fi
 if ! "$DOWN" && ! "$CONFIG_MODE" && ! "$DRY_RUN" && { "$KMS" || "$KMS_BAO"; } \
-   && [[ ! -x "${HE_KMS_COMPOSE_DIR}/kms_stack.sh" ]]; then
+   && [[ -z "$HE_KMS_COMPOSE_DIR" || ! -x "${HE_KMS_COMPOSE_DIR}/kms_stack.sh" ]]; then
   echo "No kms_stack.sh in ${HE_KMS_COMPOSE_DIR}; export HE_KMS_COMPOSE_DIR as the KMS docker-compose directory (the env file does not set it)." >&2
   exit 1
 fi
@@ -691,6 +691,10 @@ if "$KEYCLOAK" || "$KMS" || "$KMS_BAO" || "$DOWN"; then
   KC_PROJECT="${stack_project}-keycloak"
   KMS_PROJECT="${stack_project}-kms"
   KMS_ENV="${KMS_STATE_DIR}/${KMS_PROJECT}.env"
+  if "$DOWN" && [[ -f "$KMS_ENV" && ( -z "$HE_KMS_COMPOSE_DIR" || ! -x "$HE_KMS_COMPOSE_DIR/kms_stack.sh" ) ]]; then
+    echo "Export HE_KMS_COMPOSE_DIR to stop the KMS stack" >&2
+    exit 1
+  fi
 fi
 
 if ! "$DOWN" && ! "$CONFIG_MODE"; then
@@ -747,7 +751,6 @@ if "$DOWN"; then
   if "$DOWN_VOLUMES"; then stack_down=down-volumes; fi
   if [[ -f "$KMS_ENV" ]]; then kms_stack "$stack_down"; fi
   rm -f "${KMS_ENV}.addresses"
-  # The public deployment bundle leaves the Keycloak files out.
   if [[ -x "${COMPOSE_DIR}/keycloak_stack.sh" ]]; then
     with_overrides "${COMPOSE_DIR}/keycloak_stack.sh" "$stack_down" --project "$KC_PROJECT" ${env_file_args[@]+"${env_file_args[@]}"}
   fi

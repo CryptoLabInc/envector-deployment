@@ -6,7 +6,7 @@
 #   keycloak_stack.sh down  --namespace NS     delete the namespace
 #
 # up labels the namespace cryptolab.io/role=keycloak (the KMS and envector network rules reach it by that label),
-# applies keycloak.yaml with the realms of deployment/docker-compose/keycloak/import (none with --no-import: with KMS
+# applies keycloak.yaml with the realms of docker-compose/keycloak/import (none with --no-import: with KMS
 # the seed makes the KMS's realm he-kms and adds envector's part), waits until Keycloak answers,
 # and prints KEY=VALUE lines on stdout:
 #   KEYCLOAK_ISSUER_BASE   the URL clients use and tokens carry as issuer (KEYCLOAK_HOSTNAME, default
@@ -18,7 +18,7 @@
 set -euo pipefail
 
 DEV_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd "${DEV_DIR}/../../.." && pwd)"
+ROOT_DIR="$(cd "${DEV_DIR}/../.." && pwd)"
 
 die() { printf '[keycloak-stack] ERROR: %s\n' "$*" >&2; exit 1; }
 
@@ -47,7 +47,7 @@ fi
 
 kubectl create namespace "${NS}" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 kubectl label namespace "${NS}" cryptolab.io/role=keycloak --overwrite >/dev/null
-realm_files=(--from-file="${ROOT_DIR}/deployment/docker-compose/keycloak/import")
+realm_files=(--from-file="${ROOT_DIR}/docker-compose/keycloak/import")
 ! "${NO_IMPORT}" || realm_files=()
 k create configmap keycloak-realms ${realm_files[@]+"${realm_files[@]}"} \
   --dry-run=client -o yaml | k apply -f - >/dev/null

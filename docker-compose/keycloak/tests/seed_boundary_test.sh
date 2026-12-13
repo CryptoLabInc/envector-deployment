@@ -7,7 +7,7 @@
 # Needs docker, curl and python3. Listens on 127.0.0.1 only and removes its container when done.
 set -euo pipefail
 
-root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 image="quay.io/keycloak/keycloak:26.8.2"
 name="envector-seed-boundary-$$"
 password="boundary-test"
@@ -20,7 +20,7 @@ docker create --name "$name" -p 127.0.0.1::8080 \
   -e KC_BOOTSTRAP_ADMIN_USERNAME=kcadmin -e KC_BOOTSTRAP_ADMIN_PASSWORD=kcadmin \
   "$image" start-dev --import-realm >/dev/null
 # Copied in rather than mounted, so the runner's workspace needs no access from the container.
-cp "${root}/deployment/docker-compose/keycloak/import/envector-realm.json" "$import/"
+cp "${root}/docker-compose/keycloak/import/envector-realm.json" "$import/"
 chmod -R a+rX "$import"
 docker cp "$import" "${name}:/opt/keycloak/data/import"
 docker start "$name" >/dev/null
@@ -35,7 +35,7 @@ for _ in $(seq 1 90); do
 done
 "$ready" || { docker logs --tail 30 "$name" >&2; echo "Keycloak did not serve the realm envector" >&2; exit 1; }
 
-bash "${root}/deployment/scripts/auth/seed_local_keycloak_users.sh" --host 127.0.0.1 --port "$port" \
+bash "${root}/scripts/auth/seed_local_keycloak_users.sh" --host 127.0.0.1 --port "$port" \
   --user-password "$password" --keep-bootstrap-admin >/dev/null
 
 field() { python3 -I -c 'import json,sys; v=json.load(sys.stdin); print(eval(sys.argv[1]))' "$1"; }

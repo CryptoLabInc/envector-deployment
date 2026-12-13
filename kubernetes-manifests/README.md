@@ -219,7 +219,7 @@ Troubleshooting checklist
 
 ## Network Isolation (NetworkPolicy)
 
-The chart's `networkPolicy.*` values restrict traffic for the enVector namespace; `scripts/start_envector_k8s.sh` enables them. The KMS and Keycloak run in namespaces of their own (`<namespace>-kms`, `<namespace>-keycloak`), so the three stacks cannot reach each other except that enVector and the KMS reach Keycloak. The SDK, outside the cluster, carries data between enVector and the KMS.
+The chart's `networkPolicy.*` values restrict traffic for the enVector namespace. Set `networkPolicy.enabled=true` to enable them. The KMS and Keycloak run in namespaces of their own (`<namespace>-kms`, `<namespace>-keycloak`), so the three stacks cannot reach each other except that enVector and the KMS reach Keycloak. The SDK, outside the cluster, carries data between enVector and the KMS.
 
 - Deny all, except peers in the namespace and DNS.
 - The SDK reaches only the endpoint gRPC and health ports from outside.
@@ -229,7 +229,7 @@ The chart's `networkPolicy.*` values restrict traffic for the enVector namespace
 - `networkPolicy.extraEgress` opens an external Postgres, MinIO, cloud-sql-proxy or ubbagent.
 - `networkPolicy.ingressControllerNamespace` admits an ingress controller.
 
-`scripts/start_envector_k8s.sh --kms` starts the KMS in `<namespace>-kms` with the KMS's `kms_stack.sh` (the envector images and bench limits come from `bench/values-kms.yaml`), all on TLS, and emits `HE_KMS_CA_FILE`; `--kms-notls` starts it in the KMS's plaintext development mode instead, for local development only; `--keycloak` starts Keycloak in `<namespace>-keycloak` through `keycloak/keycloak_stack.sh` and turns auth on in enVector and the KMS. KMS installation and operation: the KMS README. Check the isolation with `scripts/check_stack_isolation.sh k3s <namespace>`.
+Install the KMS separately using its distribution. For a development Keycloak instance, run `keycloak/keycloak_stack.sh up --namespace <namespace>-keycloak`. Use `--no-import` when the KMS seed provisions the realm.
 
 ## Notes
 - backend waits for external storage and compute to be reachable before starting.
