@@ -1,3 +1,6 @@
+{{- if .Values.audit.enabled }}
+{{- fail "This chart does not include the audit service. Use the Docker Compose audit overlay." }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -26,6 +29,7 @@ spec:
   template:
     metadata:
       annotations:
+        resource.opentelemetry.io/service.name: envector-endpoint
         checksum/configmap: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
         {{- if .Values.audit.enabled }}
         checksum/audit-configmap: {{ include (print $.Template.BasePath "/audit-configmap.yaml") . | sha256sum }}
@@ -44,7 +48,7 @@ spec:
         {{- end }}
     spec:
       serviceAccountName: {{ include "envector-chart.serviceAccountName" . }}
-      automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken | default true }}
+      automountServiceAccountToken: {{ dig "automountServiceAccountToken" true .Values.serviceAccount }}
       {{- if .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- range .Values.imagePullSecrets }}
@@ -82,7 +86,8 @@ spec:
       initContainers:
         {{- if .Values.backend.health.enabled }}
         - name: wait-for-backend
-          image: "{{ .Values.busybox.image.repository }}:{{ .Values.busybox.image.tag }}"
+          image: "{{ include "envector-chart.image" (dict "image" .Values.busybox.image "digest" .Values.busybox.image.digest) }}"
+          {{- include "envector-chart.restrictedSecurityContext" 65534 | nindent 10 }}
           command:
             - sh
             - -c
@@ -90,16 +95,18 @@ spec:
               until wget -qO /dev/null --timeout=2 http://{{ include "envector-chart.fullname" . }}-{{ include "envector-chart.backendName" . }}:{{ .Values.backend.health.port | default 8080 }}{{ .Values.backend.health.readiness.path | default "/health/ready" }} 2>/dev/null; do echo waiting for backend readiness; sleep 2; done
         {{- end }}
         - name: wait-for-orchestrator
-          image: "{{ .Values.busybox.image.repository }}:{{ .Values.busybox.image.tag }}"
+          image: "{{ include "envector-chart.image" (dict "image" .Values.busybox.image "digest" .Values.busybox.image.digest) }}"
+          {{- include "envector-chart.restrictedSecurityContext" 65534 | nindent 10 }}
           command:
             - sh
             - -c
             - >-
               until nc -z -w 2 {{ include "envector-chart.fullname" . }}-{{ include "envector-chart.orchestratorName" . }} {{ .Values.orchestrator.service.port }}; do echo waiting for orchestrator; sleep 2; done
       containers:
-        - name: {{ include "envector-chart.endpointName" . }}
-          image: "{{ .Values.endpoint.image.repository }}:{{ .Values.endpoint.image.tag | default "latest" }}"
+        - name: envector-endpoint
+          image: "{{ include "envector-chart.image" (dict "image" .Values.endpoint.image "digest" .Values.endpoint.image.digest) }}"
           imagePullPolicy: {{ .Values.endpoint.image.pullPolicy | default "IfNotPresent" }}
+          {{- include "envector-chart.nonRootSecurityContext" . | nindent 10 }}
           ports:
             - containerPort: {{ .Values.endpoint.service.port | default 50050 }}
             - name: http-health
@@ -141,8 +148,6 @@ spec:
               value: "dns:///{{ include "envector-chart.fullname" . }}-{{ include "envector-chart.computeName" . }}:{{ .Values.compute.service.port | default 25123 }}"
             - name: ENVECTOR_SHAPER_ADDRESS
               value: "dns:///{{ include "envector-chart.fullname" . }}-{{ include "envector-chart.shaperName" . }}:{{ .Values.shaper.service.port | default 50056 }}"
-            - name: ENVECTOR_ENDPOINT_HA_MODE
-              value: {{ .Values.endpoint.ha.mode | default "active-active" | quote }}
             - name: ENVECTOR_ENDPOINT_HOST_PORT
               value: {{ .Values.endpoint.service.nodePort | default (.Values.endpoint.service.port | default 50050) | quote }}
             - name: ENVECTOR_HTTP_HEALTH_PORT
@@ -156,21 +161,26 @@ spec:
               {{- /* dig, not default: default treats false as empty and would flip it back to true */}}
               value: {{ dig "enabled" true .Values.endpoint.console | quote }}
             {{- end }}
+            - name: ENVECTOR_GRPC_REFLECTION_ENABLED
+              value: {{ dig "grpcReflection" "enabled" false .Values.endpoint | quote }}
+            - name: ENVECTOR_BACKUP_API_ENABLED
+              value: {{ dig "backupAPI" "enabled" true .Values.endpoint | quote }}
+            - name: OTEL_SERVICE_NAME
+              value: envector-endpoint
             {{- if .Values.audit.enabled }}
             - name: AUDIT_LOG_SINK
               value: "file"
             - name: AUDIT_LOG_DIR
               value: "/var/log/envector/audit"
             {{- end }}
+            {{- with .Values.endpoint.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           {{- if .Values.audit.enabled }}
           volumeMounts:
             - name: audit-logs
               mountPath: /var/log/envector/audit
           {{- end }}
-            {{- if .Values.observability.enabled }}
-            - name: OTEL_SERVICE_NAME
-              value: {{ include "envector-chart.endpointName" . | quote }}
-            {{- end }}
           {{- if .Values.endpoint.resources }}
           resources:
             {{- toYaml .Values.endpoint.resources | nindent 12 }}
@@ -179,6 +189,7 @@ spec:
         - name: audit-logagent
           image: "{{ .Values.audit.logagent.image.repository }}:{{ .Values.audit.logagent.image.tag }}"
           imagePullPolicy: {{ .Values.audit.logagent.image.pullPolicy | default "IfNotPresent" }}
+          {{- include "envector-chart.restrictedSecurityContext" 1001 | nindent 10 }}
           args: ["--config", "/etc/vector/vector.yaml"]
           volumeMounts:
             - name: audit-logs

@@ -61,6 +61,7 @@ spec:
         goog-partner-solution: isol_plb32_001kf00001cpdexiax_z2tshwkesg6ard35ayqkkenlgep7kpvo
         {{- end }}
       annotations:
+        resource.opentelemetry.io/service.name: envector-compute
         {{- if .Values.compute.license.enabled }}
         # Rollout when license Secret manifest changes (created/updated by this chart)
         checksum/compute-license: {{ include (print $.Template.BasePath "/compute-license-secret.yaml") . | sha256sum }}
@@ -72,8 +73,10 @@ spec:
         checksum/configmap: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
     spec:
       serviceAccountName: {{ include "envector-chart.serviceAccountName" . }}
-      automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken | default true }}
+      automountServiceAccountToken: {{ dig "automountServiceAccountToken" true .Values.serviceAccount }}
       terminationGracePeriodSeconds: {{ .Values.compute.terminationGracePeriodSeconds | default 120 }}
+      securityContext:
+        fsGroup: 1001
       {{- if .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- range .Values.imagePullSecrets }}
@@ -105,13 +108,18 @@ spec:
         {{- toYaml .Values.compute.tolerations | nindent 8 }}
       {{- end }}
       containers:
-        - name: {{ include "envector-chart.computeName" . }}
+        - name: envector-compute
           {{- if eq .Values.compute.variant "gpu" }}
-          image: "{{ .Values.compute.image.repository }}:{{ .Values.compute.image.tag | default "latest" }}-gpu"
+          image: "{{ include "envector-chart.image" (dict "image" .Values.compute.image "suffix" "-gpu" "digest" .Values.compute.image.gpuDigest) }}"
           {{- else }}
-          image: "{{ .Values.compute.image.repository }}:{{ .Values.compute.image.tag | default "latest" }}"
+          image: "{{ include "envector-chart.image" (dict "image" .Values.compute.image "digest" .Values.compute.image.digest) }}"
           {{ end }}
           imagePullPolicy: {{ .Values.compute.image.pullPolicy | default "IfNotPresent" }}
+          {{- with .Values.compute.command }}
+          command:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- include "envector-chart.nonRootSecurityContext" . | nindent 10 }}
           ports:
             - containerPort: {{ .Values.compute.service.port | default 25123 }}
             - name: http-health
@@ -127,11 +135,7 @@ spec:
             failureThreshold: {{ .Values.compute.health.liveness.failureThreshold }}
           readinessProbe:
             httpGet:
-              {{- if $computeLeaderOnlyHA }}
-              path: /health/pod-ready
-              {{- else }}
               path: {{ .Values.compute.health.readiness.path }}
-              {{- end }}
               port: http-health
             initialDelaySeconds: {{ .Values.compute.health.readiness.initialDelaySeconds }}
             periodSeconds: {{ .Values.compute.health.readiness.periodSeconds }}
@@ -151,6 +155,8 @@ spec:
               value: {{ .Values.compute.service.port | default 25123 | quote }}
             - name: ENVECTOR_COMPUTE_HOST
               value: {{ .Values.compute.env.host | default "0.0.0.0" | quote }}
+            - name: MALLOC_ARENA_MAX
+              value: {{ .Values.compute.env.mallocArenaMax | default 2 | quote }}
             - name: POD_NAME
               valueFrom:
                 fieldRef:
@@ -185,10 +191,8 @@ spec:
               value: {{ .Values.compute.election.retryPeriodSeconds | default 1 | quote }}
             - name: ENVECTOR_HTTP_HEALTH_PORT
               value: {{ .Values.compute.health.port | quote }}
-            {{- if .Values.observability.enabled }}
             - name: OTEL_SERVICE_NAME
-              value: {{ include "envector-chart.computeName" . | quote }}
-            {{- end }}
+              value: envector-compute
           {{- if and .Values.compute.license.enabled .Values.compute.license.injectAsEnv }}
             - name: {{ .Values.compute.license.envVarName | default "CL_LICENSE_TOKEN" }}
               valueFrom:
@@ -203,6 +207,9 @@ spec:
                   name: {{ .Values.reportingSecret }}
                   key: consumer-id
           {{- end }}
+            {{- with .Values.compute.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           {{ if and .Values.compute.license.enabled .Values.compute.license.mountAsFile }}
           volumeMounts:
             - name: compute-license
@@ -224,6 +231,7 @@ spec:
         - name: ubbagent
           image: "{{ .Values.ubbagent.image.repository }}:{{ .Values.ubbagent.image.tag }}"
           imagePullPolicy: IfNotPresent
+          {{- include "envector-chart.restrictedSecurityContext" 65532 | nindent 10 }}
           env:
             - name: AGENT_CONFIG_FILE
               value: /etc/ubbagent/config.yaml

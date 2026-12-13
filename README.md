@@ -15,7 +15,7 @@
 - **⚡ High Performance**: Optimized vector similarity search algorithms
 - **🏗️ Microservices Architecture**: Scalable and maintainable service design
 - **🐳 Multi-Platform Deployment**: Docker Compose and Kubernetes (Helm) support
-- **🔑 Managed Key Management (KMS)**: Optional server-side key custody backed by HashiCorp Vault
+- **🔑 Managed Key Management (KMS)**: Optional server-side key custody backed by OpenBao (or HashiCorp Vault)
 - **👤 Authentication & Authorization**: Optional OIDC integration (Keycloak) with per-principal access control
 - **📝 Audit Logging**: Optional tamper-evident audit pipeline (Redpanda) for API and key operations
 - **📱 Python SDK**: Easy-to-use client library for integration
@@ -25,7 +25,7 @@
 
 - **Fully Homomorphic Encryption**: Secure computation on encrypted data
 - **Client-side Key Management**: Secret key never leaves the client
-- **Managed Key Management (optional)**: Server-side key custody via the enVector KMS, backed by HashiCorp Vault (TLS by default)
+- **Managed Key Management (optional)**: Server-side key custody via the enVector KMS, backed by OpenBao or HashiCorp Vault (TLS by default)
 - **Encrypted Vector Storage**: All vector data is encrypted at rest (at-rest)
 - **Secure Search**: Search operations performed on encrypted data (in-use)
 - **OIDC Authentication (optional)**: Token-based auth and per-principal authorization via Keycloak
@@ -61,7 +61,7 @@ enVector consists of five main microservices:
 
 ### Optional Components
 
-- **KMS**: Server-side key management service (TLS by default), backed by HashiCorp Vault
+- **KMS**: Server-side key management service (TLS by default), backed by OpenBao or HashiCorp Vault
 - **Keycloak**: OIDC identity provider for authentication and authorization
 - **Audit**: Audit-log collector and exporter (Redpanda-based pipeline)
 - **CA (step-ca)**: Local certificate authority for issuing service TLS certificates
@@ -79,15 +79,12 @@ envector-deployment/
 │   ├── docker-compose.envector.yml  # Core application services
 │   ├── docker-compose.infra.yml     # Postgres + MinIO (adds readiness deps to core)
 │   ├── docker-compose.gpu.yml       # GPU override for compute
-│   ├── docker-compose.kms.yml       # KMS overlay (TLS, implies CA)
-│   ├── docker-compose.kms-notls.yml # KMS overlay without TLS (dev only)
-│   ├── docker-compose.kms-audit.yml # KMS audit pipeline overlay
-│   ├── docker-compose.keycloak.yml  # Keycloak (OIDC) overlay
+│   ├── docker-compose.auth.yml      # Endpoint token auth overlay
+│   ├── docker-compose.keycloak.yml  # Keycloak + Postgres (own compose project)
 │   ├── docker-compose.audit.yml     # Audit pipeline overlay
 │   ├── docker-compose.ca.yml        # Local CA (step-ca) overlay
 │   ├── docker-compose.network.yml   # External network overlay
 │   ├── ca/                          # step-ca entrypoint/config
-│   ├── kms/                         # KMS + Vault config and cert init
 │   ├── keycloak/                    # Keycloak realm import
 │   ├── audit/                       # Audit collector config
 │   ├── .env.example                 # environment variables for envector
@@ -130,8 +127,8 @@ cp .env.example .env
 
 # Enable optional overlays via flags (see ./start_envector.sh --help):
 #   --gpu        GPU acceleration for compute
-#   --kms        Managed key management with TLS (implies --ca)
-#   --keycloak   OIDC authentication (Keycloak)
+#   --kms        KMS as its own compose project (TLS, OpenBao)
+#   --keycloak   OIDC authentication (Keycloak, own compose project)
 #   --audit      Audit logging pipeline (implies --keycloak)
 #   --num-compute N / --num-orchestrator N   Scale workers
 # Example:
@@ -177,21 +174,25 @@ kubectl get svc
 
 enVector ships optional overlays that layer managed key custody, authentication, transport security, and audit logging on top of the core stack. They are opt-in and composed via `start_envector.sh` flags (Docker Compose) or Helm values (Kubernetes). For step-by-step setup, see the [docker-compose README](docker-compose/README.md).
 
-- **KMS** (`--kms`): Server-side FHE key custody backed by HashiCorp Vault. Uses service TLS by default (implies the local CA overlay). A no-TLS variant (`--kms-notls`) is available for development only.
+- **KMS** (`--kms`, `--kms-bao`): Server-side FHE key custody. The KMS runs as its own compose project started by the KMS's `kms_stack.sh` in the exported `HE_KMS_COMPOSE_DIR` (TLS, OpenBao, or Vault per the env file), separate from envector; the SDK carries data between them. Installation and operation: the KMS README.
 - **Authentication** (`--keycloak`): OIDC-based authentication and per-principal authorization via Keycloak. Token helpers live in [`scripts/auth/`](scripts/auth/).
 - **Audit Logging** (`--audit`, `--kms-audit`): Tamper-evident audit trail for API and key-management operations, exported to S3-compatible storage.
 - **Local CA** (`--ca`): step-ca based certificate authority that issues TLS certificates for service-to-service communication.
 
-> **Note**: The no-TLS KMS overlay (`--kms-notls`) is intended for local development only and must not be used in production.
+> **Note**: The KMS state kept in `docker-compose/.kms/` (unseal shares, pins, CA) is for local development only and must not be used in production.
 
 ## ⬆️ Upgrading & Migrations
 
-Database schema migrations and upgrade runbooks for moving between releases are provided in [`scripts/migrations/`](scripts/migrations/):
+Releases with schema migrations apply the database schema in a dedicated step: the one-shot `metadatadb-migrate` service in Docker Compose and the `metadatadb-migrate` init container of the backend and orchestrator pods in Helm run before the backend and orchestrator start, while the one-shot `metadatadb-migrate` service in Swarm has no start-order guarantee and retries until it succeeds. These steps are meant for development; a production deployment should apply the schema with a pre-deploy migration job that runs `/envector-backend migrate` from the backend image, and set `metadatadbMigrate.enabled: false` in Helm. In Docker Compose the step stays and finds the schema up to date. The migrate command retries the database connection 30 times, 1 second apart, so the Compose step also waits for an external database. The backend and orchestrator check the schema version when they start and exit unless the database is at the release's last migration. A database created by a release before schema migrations cannot be upgraded; recreate it.
+
+See [`scripts/migrations/`](scripts/migrations/) for how to apply the schema migrations. The scripts in [`scripts/migrations/legacy/`](scripts/migrations/legacy/) upgrade databases only up to releases before schema migrations:
 
 - `1.4.0-1.4.4_to_latest.sql` + `1.4.0-1.4.4_to_latest_runbook.md` — upgrade from 1.4.0–1.4.4
 - `1.4.5-1.4.6_to_latest.sql` + `1.4.5-1.4.6_to_latest_runbook.md` — upgrade from 1.4.5–1.4.6
 
 Always read the matching runbook before applying a migration; it documents prerequisites, backup steps, and verification.
+
+The KMS is configured only with `HE_KMS_*` variables; an `ENVECTOR_KMS_*` setting stops `start_envector.sh` with a hint naming the replacement. KMS upgrade and operation: the KMS README.
 
 ## 🔧 Configuration
 
@@ -210,8 +211,8 @@ Optional overlays add further variables (full list and defaults in [`docker-comp
 
 | Variable | Description | Overlay |
 |----------|-------------|---------|
-| `ENVECTOR_KMS_SECRET_MANAGER_ADDR` | Vault address used by the KMS | KMS |
-| `ENVECTOR_KMS_REQUIRE_SM_TLS` | Require TLS to the secret manager (Vault/OpenBao); legacy `ENVECTOR_KMS_REQUIRE_VAULT_TLS` still honored | KMS |
+| `HE_KMS_SECRET_MANAGER_ADDR` | Vault address used by the KMS | KMS |
+| `HE_KMS_REQUIRE_SM_TLS` | Require TLS to the secret manager (Vault/OpenBao); legacy `HE_KMS_REQUIRE_VAULT_TLS` still honored | KMS |
 | `ENVECTOR_AUTH_JWKS_URL` | JWKS endpoint for token validation | Keycloak |
 | `ENVECTOR_AUTH_PRINCIPAL_CLAIM` | Token claim used as the principal | Keycloak |
 | `KEYCLOAK_REALM` | Keycloak realm name | Keycloak |
@@ -268,11 +269,11 @@ results = index.search(vectors[0], top_k=5)
 from pyenvector.crypto import KeyGenerator, Cipher
 
 # Generate FHE keys
-keygen = KeyGenerator("./keys/my_key")
+keygen = KeyGenerator("./keys", key_id="my_key")
 keygen.generate_keys()
 
 # Create cipher for encryption/decryption
-cipher = Cipher(dim=512, enc_key_path="./keys/my_key/EncKey.bin")
+cipher = Cipher(dim=512, enc_key_path="./keys/my_key/EncKey.clke")
 ```
 
 ### Example Notebooks

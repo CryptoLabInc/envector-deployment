@@ -50,6 +50,9 @@ spec:
         component: embedded-minio
     spec:
       serviceAccountName: {{ include "envector-chart.serviceAccountName" . }}
+      # Pod-level override honors the opt-out even with serviceAccount.create=false,
+      # where the chart does not own (and cannot modify) the externally managed SA.
+      automountServiceAccountToken: {{ dig "automountServiceAccountToken" true .Values.serviceAccount }}
       securityContext:
         runAsUser: 1000
         runAsGroup: 1000
@@ -58,6 +61,7 @@ spec:
         - name: minio
           image: "{{ .Values.embeddedMinio.image.repository }}:{{ .Values.embeddedMinio.image.tag }}"
           imagePullPolicy: IfNotPresent
+          {{- include "envector-chart.restrictedSecurityContext" 1000 | nindent 10 }}
           args: ["server", "/data"]
           ports:
             - containerPort: 9000

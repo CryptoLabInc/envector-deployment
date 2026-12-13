@@ -1,0 +1,109 @@
+# Postgres and MinIO for the k3s nightly, with the images, arguments and credentials of
+# docker-compose.infra.yml and .env.example. A restarted container must find its data, and emptyDir would
+# put it under the kubelet directory on elsa's small root disk; local-path PVCs keep it on /data/k3s/storage.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: metadatadb-data
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi # local-path does not enforce the size
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: storage-data
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi # local-path does not enforce the size
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: metadatadb
+spec:
+  selector: {app: metadatadb}
+  ports:
+    - {name: postgres, port: 5432}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: metadatadb
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: metadatadb}
+  template:
+    metadata:
+      labels: {app: metadatadb}
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:16.16-trixie
+          args: ["-c", "max_wal_size=8GB", "-c", "checkpoint_timeout=10min", "-c", "max_connections=1000"]
+          env:
+            - {name: POSTGRES_USER, value: postgres}
+            - {name: POSTGRES_PASSWORD, value: abcdefghi}
+            - {name: POSTGRES_DB, value: mydatabase}
+          ports:
+            - containerPort: 5432
+          readinessProbe:
+            exec:
+              # -h forces TCP: the image's init-time server listens on the Unix socket only.
+              command: ["sh", "-c", "pg_isready -h 127.0.0.1 -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\""]
+            periodSeconds: 2
+            timeoutSeconds: 5
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/postgresql/data}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: metadatadb-data}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: storage
+spec:
+  selector: {app: storage}
+  ports:
+    - {name: s3, port: 59000}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: storage
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: storage}
+  template:
+    metadata:
+      labels: {app: storage}
+    spec:
+      containers:
+        - name: minio
+          image: cryptolabinc/minio:2025-10-15-go1.26.11
+          args: ["server", "/data", "--address", ":59000", "--console-address", ":59001"]
+          env:
+            - {name: MINIO_ROOT_USER, value: minioadmin}
+            - {name: MINIO_ROOT_PASSWORD, value: abcdefghi}
+            # MinIO's Go build is not cgroup-aware.
+            - {name: GOMAXPROCS, value: "16"}
+          ports:
+            - containerPort: 59000
+          readinessProbe:
+            httpGet: {path: /minio/health/live, port: 59000}
+            periodSeconds: 2
+            timeoutSeconds: 5
+          volumeMounts:
+            - {name: data, mountPath: /data}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: storage-data}

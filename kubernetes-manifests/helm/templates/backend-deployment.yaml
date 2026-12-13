@@ -1,15 +1,14 @@
 {{- /*
-  Leader-only readiness + leader-only Service routing whenever k8s-lease election
-  is enabled, independent of replica count. At replicas=1 this lets the new
-  follower pod pass /health/pod-ready during a rolling update so the rollout can
-  proceed and terminate the old leader, which releases the lease (ReleaseOnCancel)
-  and lets the new pod take over leadership. Without this, replicas=1 used the strict
-  /health/ready probe and the new follower stayed 503 forever, deadlocking the rollout.
-  The "HA" suffix is kept for naming parity with the compute/orchestrator/shaper vars.
+  The readiness probe passes on a standby, so at replicas=1 a rolling update
+  brings the new pod up and terminates the old leader, which releases the lease
+  (ReleaseOnCancel) and lets the new pod take over leadership. With k8s-lease the
+  Service in service.yaml selects only the leader-labeled pod.
 */ -}}
 {{- /* dig defaults only when the key is absent; an explicit "" disables election (HA off). */ -}}
 {{- $backendElectionBackend := dig "election" "backend" "k8s-lease" .Values.backend }}
-{{- $backendLeaderOnlyHA := eq $backendElectionBackend "k8s-lease" }}
+{{- $embeddedPostgres := eq (toString .Values.embeddedPostgres.enabled) "true" }}
+{{- $metadatadbMigrate := include "envector-chart.metadatadbMigrate" . }}
+{{- $shaperActiveActive := and (ne (.Values.shaper.election.backend | default "") "k8s-lease") (gt (int (.Values.shaper.replicas | default 1)) 1) }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -48,6 +47,10 @@ spec:
   template:
     metadata:
       annotations:
+        resource.opentelemetry.io/service.name: envector-backend
+        {{- with .Values.backend.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
         checksum/configmap: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
         {{- if and (not .Values.externalSecrets.dbSecret.enabled) (eq (.Values.existingSecrets.dbSecret | default "") "") }}
         checksum/secret-db: {{ include (print $.Template.BasePath "/secret-db.yaml") . | sha256sum }}
@@ -69,7 +72,7 @@ spec:
         {{- end }}
     spec:
       serviceAccountName: {{ include "envector-chart.serviceAccountName" . }}
-      automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken | default true }}
+      automountServiceAccountToken: {{ dig "automountServiceAccountToken" true .Values.serviceAccount }}
       {{- if .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- range .Values.imagePullSecrets }}
@@ -100,16 +103,23 @@ spec:
       tolerations:
         {{- toYaml .Values.backend.tolerations | nindent 8 }}
       {{- end }}
-      {{- if eq (toString .Values.embeddedPostgres.enabled) "true" }}
+      {{- if or $embeddedPostgres $metadatadbMigrate }}
       initContainers:
+        {{- if $embeddedPostgres }}
         - name: wait-postgres
-          image: "{{ .Values.busybox.image.repository }}:{{ .Values.busybox.image.tag }}"
+          image: "{{ include "envector-chart.image" (dict "image" .Values.busybox.image "digest" .Values.busybox.image.digest) }}"
+          {{- include "envector-chart.restrictedSecurityContext" 65534 | nindent 10 }}
           command: ["sh", "-c", "until nc -z {{ include "envector-chart.fullname" . }}-embedded-pg 5432; do echo waiting for postgres; sleep 2; done"]
+        {{- end }}
+        {{- if $metadatadbMigrate }}
+        {{- include "envector-chart.metadatadbMigrateContainer" (dict "root" . "image" .Values.backend.image "extraEnv" .Values.backend.extraEnv "command" (list "/envector-backend" "migrate") "config" (printf "%s-%s-config" (include "envector-chart.fullname" .) (include "envector-chart.backendName" .))) | nindent 8 }}
+        {{- end }}
       {{- end }}
       containers:
-        - name: {{ include "envector-chart.backendName" . }}
-          image: "{{ .Values.backend.image.repository }}:{{ .Values.backend.image.tag | default "latest" }}"
+        - name: envector-backend
+          image: "{{ include "envector-chart.image" (dict "image" .Values.backend.image "digest" .Values.backend.image.digest) }}"
           imagePullPolicy: {{ .Values.backend.image.pullPolicy | default "IfNotPresent" }}
+          {{- include "envector-chart.nonRootSecurityContext" . | nindent 10 }}
           ports:
             - containerPort: {{ .Values.backend.service.port | default 50051 }}
             - name: http-health
@@ -125,11 +135,7 @@ spec:
             failureThreshold: {{ .Values.backend.health.liveness.failureThreshold }}
           readinessProbe:
             httpGet:
-              {{- if $backendLeaderOnlyHA }}
-              path: /health/pod-ready
-              {{- else }}
               path: {{ .Values.backend.health.readiness.path }}
-              {{- end }}
               port: http-health
             initialDelaySeconds: {{ .Values.backend.health.readiness.initialDelaySeconds }}
             periodSeconds: {{ .Values.backend.health.readiness.periodSeconds }}
@@ -185,14 +191,12 @@ spec:
               value: "dns:///{{ include "envector-chart.fullname" . }}-{{ include "envector-chart.orchestratorName" . }}:{{ .Values.orchestrator.service.port | default 25121 }}"
             {{- if .Values.shaper.enabled }}
             - name: ENVECTOR_SHAPER_ADDRESS
-              value: "dns:///{{ include "envector-chart.fullname" . }}-{{ include "envector-chart.shaperName" . }}:{{ .Values.shaper.service.port | default 50052 }}"
+              value: "dns:///{{ include "envector-chart.fullname" . }}-{{ include "envector-chart.shaperName" . }}{{ if $shaperActiveActive }}{{ default "-headless" .Values.shaper.service.headlessSuffix }}{{ end }}:{{ .Values.shaper.service.port | default 50052 }}"
             {{- end }}
             - name: ENVECTOR_HTTP_HEALTH_PORT
               value: {{ .Values.backend.health.port | quote }}
-            {{- if .Values.observability.enabled }}
             - name: OTEL_SERVICE_NAME
-              value: {{ include "envector-chart.backendName" . | quote }}
-            {{- end }}
+              value: envector-backend
           {{- if .Values.reportingSecret }}
             - name: ENVECTOR_MARKETPLACE_CONSUMER_ID
               valueFrom:
@@ -200,6 +204,9 @@ spec:
                   name: {{ .Values.reportingSecret }}
                   key: consumer-id
           {{- end }}
+            {{- with .Values.backend.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           {{- if .Values.backend.resources }}
           resources:
             {{- toYaml .Values.backend.resources | nindent 12 }}

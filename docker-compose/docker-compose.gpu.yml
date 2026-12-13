@@ -30,7 +30,15 @@ services:
               capabilities:
                 - gpu
     depends_on:
-      - "envector-orchestrator"
+      envector-orchestrator:
+        condition: service_healthy
+        required: false
+    healthcheck:
+      test: ["CMD", "/app/envector-compute", "healthcheck"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
 
   envector-compute-gpu1:
     <<: *ENVECTOR_COMPUTE_gpu_base

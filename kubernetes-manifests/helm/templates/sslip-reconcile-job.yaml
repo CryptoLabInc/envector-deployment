@@ -1,0 +1,334 @@
+{{/*
+# envector-chart/templates/sslip-reconcile-job.yaml
+#
+# Make the no-domain publicTls path truly ONE-CLICK.
+#
+# Problem: the GKE Gateway's load-balancer IP only exists AFTER the Gateway is
+# created, so the sslip.io host (e.g. "34-1-2-3.sslip.io") that the cert + routes
+# + issuer must bind to cannot be known at `helm install` time. The old flow was a
+# TWO-STEP deploy: install -> read the Gateway IP -> `helm upgrade` with
+# publicTls.host=<ip>.sslip.io.
+#
+# This post-install/post-upgrade Helm-hook Job removes step 2. It uses ONLY the
+# Kubernetes API (RBAC below) -- NO GCP IAM -- so it works on any GKE cluster the
+# chart can already deploy to. It:
+#   1. waits for the Gateway's .status.addresses[0].value (the LB IP),
+#   2. derives the sslip.io host (IPv4 dots -> dashes + ".sslip.io"),
+#   3. patches the LIVE objects to that host:
+#        - the Gateway HTTPS listener hostname,
+#        - the endpoint HTTPRoute .spec.hostnames,
+#        - the Keycloak HTTPRoute .spec.hostnames (when bundledKeycloak is on),
+#        - the cert-manager Certificate .spec.dnsNames (when certManager is on),
+#        - the endpoint OIDC issuer (ConfigMap ENVECTOR_AUTH_OIDC_ISSUER) + an
+#          endpoint rollout (a ConfigMap consumed via envFrom does NOT hot-reload),
+#        - Keycloak's KC_HOSTNAME env (when bundledKeycloak is on), which triggers
+#          its own rollout so the token `iss` matches the endpoint issuer.
+#   4. is idempotent: `kubectl patch`/`set env` are declarative, so a re-run whose
+#      live state already matches the host is a no-op and does not churn rollouts.
+#      On `helm upgrade` the chart renders the host already on the live Gateway
+#      (publicTlsEffectiveHost, via `lookup`), so Helm does not revert the objects
+#      above to the sentinel and the Job only acts on a first install or when the
+#      Gateway IP changed.
+#
+# Rendered ONLY on the auto-derive path (publicTls.enabled=true AND the
+# autoSslipHost switch resolves ON -- see the publicTlsAutoSslip helper). When an
+# operator sets publicTls.host to a real domain, this Job does NOT render.
+*/}}
+{{- if eq (include "envector-chart.publicTlsAutoSslip" .) "true" }}
+{{- $fullname := include "envector-chart.fullname" . }}
+{{- $endpoint := printf "%s-%s" $fullname (include "envector-chart.endpointName" .) }}
+{{- $kcName := printf "%s-keycloak" $fullname }}
+{{- $gwName := printf "%s-public" $fullname }}
+{{- $endpointRoute := printf "%s-public" $endpoint }}
+{{- $kcRoute := printf "%s-public" $kcName }}
+{{- $tlsSecret := .Values.publicTls.tlsSecretName | default (printf "%s-public-tls" $fullname) }}
+{{- $endpointConfig := printf "%s-config" $endpoint }}
+{{- $reconcileName := printf "%s-sslip-reconcile" $fullname }}
+{{- $bundledOn := eq (toString .Values.bundledKeycloak.enabled) "true" }}
+{{- $certManagerOn := eq (toString .Values.publicTls.certManager.enabled) "true" }}
+{{- $realm := .Values.bundledKeycloak.realm }}
+{{- $ipWaitTimeout := int (.Values.publicTls.reconcile.ipWaitTimeoutSec | default 600) }}
+{{- $ipPollInterval := int (.Values.publicTls.reconcile.ipPollIntervalSec | default 10) }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $reconcileName }}
+  labels:
+    app: {{ $fullname }}
+    component: sslip-reconcile
+    {{- include "envector-chart.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/hook": post-install,post-upgrade
+    # weight 8: run AFTER the Gateway/routes/cert are applied (they are normal,
+    # non-hook resources installed before any hooks) and after the Keycloak
+    # bootstrap Job (weight 5) so KC_HOSTNAME edits land on a settled Deployment.
+    "helm.sh/hook-weight": "8"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+  {{- if .Values.reportingSecret }}
+    goog-partner-solution: isol_plb32_001kf00001cpdexiax_z2tshwkesg6ard35ayqkkenlgep7kpvo
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $reconcileName }}
+  labels:
+    app: {{ $fullname }}
+    component: sslip-reconcile
+    {{- include "envector-chart.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/hook": post-install,post-upgrade
+    "helm.sh/hook-weight": "8"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+rules:
+  # Read the Gateway to poll for the LB IP; patch its listener hostname.
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["gateways"]
+    verbs: ["get", "list", "watch", "patch"]
+  # Patch the endpoint + Keycloak HTTPRoute hostnames.
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["httproutes"]
+    verbs: ["get", "patch"]
+  {{- if $certManagerOn }}
+  # Patch the cert-manager Certificate dnsNames.
+  - apiGroups: ["cert-manager.io"]
+    resources: ["certificates"]
+    verbs: ["get", "patch"]
+  {{- end }}
+  # Patch the endpoint OIDC issuer ConfigMap.
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "patch"]
+  # Restart the endpoint Deployment (kubectl rollout restart) and, when bundled,
+  # the Keycloak Deployment (KC_HOSTNAME via `kubectl set env`).
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $reconcileName }}
+  labels:
+    app: {{ $fullname }}
+    component: sslip-reconcile
+    {{- include "envector-chart.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/hook": post-install,post-upgrade
+    "helm.sh/hook-weight": "8"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $reconcileName }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $reconcileName }}
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $reconcileName }}
+  labels:
+    app: {{ $fullname }}
+    component: sslip-reconcile
+    {{- include "envector-chart.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/hook": post-install,post-upgrade
+    "helm.sh/hook-weight": "8"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+data:
+  reconcile.sh: |-
+    #!/usr/bin/env sh
+    # POSIX sh. The reconcile image (publicTls.reconcile.image, default
+    # alpine/k8s) MUST provide /bin/sh + busybox coreutils — a distroless kubectl
+    # image (e.g. registry.k8s.io/kubectl) has NO shell and this Job fails to
+    # start (exec /bin/sh: no such file or directory). See values.yaml.
+    # No bashisms; use only kubectl + busybox coreutils (tr, sed, grep, cut).
+    set -eu
+
+    NS="{{ .Release.Namespace }}"
+    GW="{{ $gwName }}"
+    ENDPOINT_ROUTE="{{ $endpointRoute }}"
+    ENDPOINT_DEPLOY="{{ $endpoint }}"
+    ENDPOINT_CONFIG="{{ $endpointConfig }}"
+    REALM="{{ $realm }}"
+    TIMEOUT={{ $ipWaitTimeout }}
+    INTERVAL={{ $ipPollInterval }}
+
+    echo "[sslip-reconcile] waiting up to ${TIMEOUT}s for Gateway ${GW} LB IP..."
+    IP=""
+    ELAPSED=0
+    while [ "${ELAPSED}" -lt "${TIMEOUT}" ]; do
+      # .status.addresses[0].value is the programmed LB IP. jsonpath returns ""
+      # (not an error) until the Gateway is programmed, so tolerate empty.
+      IP="$(kubectl get gateway "${GW}" -n "${NS}" \
+        -o jsonpath='{.status.addresses[0].value}' 2>/dev/null || true)"
+      if [ -n "${IP}" ]; then
+        break
+      fi
+      sleep "${INTERVAL}"
+      ELAPSED=$((ELAPSED + INTERVAL))
+    done
+
+    if [ -z "${IP}" ]; then
+      echo "[sslip-reconcile] ERROR: Gateway ${GW} did not report an LB IP within ${TIMEOUT}s." >&2
+      echo "[sslip-reconcile] Check the Gateway status (kubectl describe gateway ${GW} -n ${NS})." >&2
+      exit 1
+    fi
+
+    # Guard: sslip.io host derivation is IPv4-only. A dotted-quad has exactly
+    # four 1-3 digit octets. If GKE ever reports an IPv6 or hostname address,
+    # fail loudly rather than mangling it into an invalid host.
+    if ! echo "${IP}" | grep -Eq '^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$'; then
+      echo "[sslip-reconcile] ERROR: Gateway address '${IP}' is not an IPv4 dotted-quad; cannot derive a sslip.io host." >&2
+      exit 1
+    fi
+
+    HOST="$(echo "${IP}" | tr '.' '-').sslip.io"
+    ISSUER="https://${HOST}/realms/${REALM}"
+    echo "[sslip-reconcile] Gateway IP=${IP} -> host=${HOST}"
+
+    # --- Patch the LIVE Gateway HTTPS listener hostname -------------------------
+    # The Gateway is a CRD, so `kubectl patch --type=merge` is a JSON Merge Patch
+    # (RFC 7386), which REPLACES the whole listeners array rather than merging by
+    # `name`. Passing only {name,hostname} would drop the "http" (ACME) listener
+    # AND the https listener's required port/protocol/tls, so the admission
+    # webhook rejects the patch ("spec.listeners[0].port: Required value") and the
+    # Job fails. Instead, JSON-patch ONLY the https listener's hostname by its
+    # index (located by name, so order-independent), leaving every other field and
+    # the http listener untouched.
+    echo "[sslip-reconcile] patching Gateway ${GW} https listener hostname"
+    HTTPS_IDX="$(kubectl get gateway "${GW}" -n "${NS}" \
+      -o jsonpath='{range .spec.listeners[*]}{.name}{"\n"}{end}' \
+      | grep -n '^https$' | head -1 | cut -d: -f1)"
+    if [ -z "${HTTPS_IDX}" ]; then
+      echo "[sslip-reconcile] ERROR: Gateway ${GW} has no 'https' listener to patch." >&2
+      exit 1
+    fi
+    # jsonpath range is 0-based; `grep -n` is 1-based.
+    HTTPS_IDX=$((HTTPS_IDX - 1))
+    kubectl patch gateway "${GW}" -n "${NS}" --type=json -p \
+      "[{\"op\":\"replace\",\"path\":\"/spec/listeners/${HTTPS_IDX}/hostname\",\"value\":\"${HOST}\"}]"
+
+    # --- Patch the endpoint HTTPRoute hostnames --------------------------------
+    echo "[sslip-reconcile] patching HTTPRoute ${ENDPOINT_ROUTE} hostnames"
+    kubectl patch httproute "${ENDPOINT_ROUTE}" -n "${NS}" --type=merge -p \
+      "{\"spec\":{\"hostnames\":[\"${HOST}\"]}}"
+
+    {{- if $bundledOn }}
+    # --- Patch the Keycloak HTTPRoute hostnames --------------------------------
+    KC_ROUTE="{{ $kcRoute }}"
+    KC_DEPLOY="{{ $kcName }}"
+    echo "[sslip-reconcile] patching HTTPRoute ${KC_ROUTE} hostnames"
+    kubectl patch httproute "${KC_ROUTE}" -n "${NS}" --type=merge -p \
+      "{\"spec\":{\"hostnames\":[\"${HOST}\"]}}"
+    {{- end }}
+
+    {{- if $certManagerOn }}
+    # --- Patch the cert-manager Certificate dnsNames ---------------------------
+    # cert-manager re-issues for the new dnsNames; the Gateway listener already
+    # references the same Secret so the swap is transparent to clients.
+    CERT="{{ $tlsSecret }}"
+    echo "[sslip-reconcile] patching Certificate ${CERT} dnsNames"
+    kubectl patch certificate "${CERT}" -n "${NS}" --type=merge -p \
+      "{\"spec\":{\"dnsNames\":[\"${HOST}\"]}}"
+    {{- end }}
+
+    {{- if $bundledOn }}
+    # --- Align the endpoint OIDC issuer (bundled Keycloak only) -----------------
+    # The derived ISSUER (https://<host>/realms/<realm>) is the BUNDLED Keycloak's
+    # issuer, so this reconciliation applies ONLY when bundledKeycloak is enabled.
+    # On the external-OIDC path (endpoint.auth.enabled=true with an operator IdP)
+    # ENVECTOR_AUTH_OIDC_ISSUER is the operator's own issuer, unrelated to the
+    # public Gateway host — overwriting it here would reject every real token, so
+    # it is left untouched (the endpoint route hostname is still realigned above).
+    # ENVECTOR_AUTH_OIDC_ISSUER lives in the endpoint's ConfigMap, consumed via
+    # envFrom -> it does NOT hot-reload, so patch the ConfigMap AND roll the
+    # Deployment. Read the current value first: if it already matches, skip the
+    # rollout so a steady-state `helm upgrade` re-run (which already renders the live host) does not churn pods.
+    CUR_ISSUER="$(kubectl get configmap "${ENDPOINT_CONFIG}" -n "${NS}" \
+      -o jsonpath='{.data.ENVECTOR_AUTH_OIDC_ISSUER}' 2>/dev/null || true)"
+    if [ "${CUR_ISSUER}" != "${ISSUER}" ]; then
+      echo "[sslip-reconcile] patching ConfigMap ${ENDPOINT_CONFIG} ENVECTOR_AUTH_OIDC_ISSUER=${ISSUER}"
+      kubectl patch configmap "${ENDPOINT_CONFIG}" -n "${NS}" --type=merge -p \
+        "{\"data\":{\"ENVECTOR_AUTH_OIDC_ISSUER\":\"${ISSUER}\"}}"
+      echo "[sslip-reconcile] rolling endpoint Deployment ${ENDPOINT_DEPLOY} to pick up the new issuer"
+      # The issuer just changed (first install, or the Gateway IP changed), and the
+      # pods read it only at start, so restart them.
+      kubectl rollout restart deployment/"${ENDPOINT_DEPLOY}" -n "${NS}"
+    else
+      echo "[sslip-reconcile] endpoint issuer already ${ISSUER}; no rollout needed"
+    fi
+
+    # --- Align Keycloak KC_HOSTNAME (token `iss`) ------------------------------
+    # KC_HOSTNAME is a literal env value on the Keycloak Deployment. `kubectl set
+    # env` is index-free + idempotent (unchanged value => no new rollout) and
+    # triggers a rollout when the value actually changes.
+    KC_HOSTNAME_VAL="https://${HOST}"
+    echo "[sslip-reconcile] setting KC_HOSTNAME=${KC_HOSTNAME_VAL} on Deployment ${KC_DEPLOY}"
+    kubectl set env deployment/"${KC_DEPLOY}" -n "${NS}" "KC_HOSTNAME=${KC_HOSTNAME_VAL}"
+    {{- end }}
+
+    echo "[sslip-reconcile] done. public host = ${HOST}"
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $reconcileName }}
+  labels:
+    app: {{ $fullname }}
+    component: sslip-reconcile
+    {{- include "envector-chart.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/hook": post-install,post-upgrade
+    "helm.sh/hook-weight": "8"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 5
+  # The Job may legitimately poll for several minutes while the LB IP is
+  # programmed; give the pod an activeDeadline that comfortably exceeds the
+  # IP-wait timeout plus the patch/rollout work.
+  activeDeadlineSeconds: {{ add $ipWaitTimeout 300 }}
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app: {{ $fullname }}
+        component: sslip-reconcile
+    spec:
+      restartPolicy: OnFailure
+      serviceAccountName: {{ $reconcileName }}
+      {{- /* This Job calls kubectl as its own ServiceAccount (the Role above grants
+             only what reconcile.sh patches), so it always needs the token, even
+             when serviceAccount.automountServiceAccountToken=false turns it off for
+             the chart's workloads. */}}
+      automountServiceAccountToken: true
+      {{- if .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- range .Values.imagePullSecrets }}
+        - name: {{ . }}
+        {{- end }}
+      {{- end }}
+      containers:
+        - name: reconcile
+          image: "{{ .Values.publicTls.reconcile.image.repository }}:{{ .Values.publicTls.reconcile.image.tag }}"
+          imagePullPolicy: {{ .Values.publicTls.reconcile.image.pullPolicy | default "IfNotPresent" }}
+          {{- include "envector-chart.restrictedSecurityContext" 65534 | nindent 10 }}
+          command: ["/bin/sh", "/scripts/reconcile.sh"]
+          env:
+            # uid 65534 has no writable home; kubectl keeps its discovery cache under $HOME.
+            - name: HOME
+              value: /tmp
+          volumeMounts:
+            - name: reconcile-script
+              mountPath: /scripts
+              readOnly: true
+      volumes:
+        - name: reconcile-script
+          configMap:
+            name: {{ $reconcileName }}
+            defaultMode: 0755
+{{- end }}

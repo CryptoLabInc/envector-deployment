@@ -1,0 +1,223 @@
+suite: schema migration init containers
+set:
+  compute.license.createSecret: false
+tests:
+  # The image tag is the schema version, so each init container must run its
+  # pod's own image with that service's schema setting.
+  - it: runs the backend image's migrate command with the backend's database settings
+    template: templates/backend-deployment.yaml
+    set:
+      backend.image.tag: v9
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[?(@.name=="metadatadb-migrate")].command
+          value: ["/envector-backend", "migrate"]
+      - equal:
+          path: spec.template.spec.initContainers[?(@.name=="metadatadb-migrate")].image
+          value: cryptolabinc/envector-backend:v9
+      - contains:
+          path: spec.template.spec.initContainers[?(@.name=="metadatadb-migrate")].envFrom
+          content:
+            configMapRef:
+              name: RELEASE-NAME-envector-chart-backend-config
+      - contains:
+          path: spec.template.spec.initContainers[?(@.name=="metadatadb-migrate")].envFrom
+          content:
+            secretRef:
+              name: RELEASE-NAME-envector-chart-db-secret
+
+  - it: runs the orchestrator image's migrate command with the orchestrator's database settings
+    template: templates/orchestrator-deployment.yaml
+    documentIndex: 1
+    set:
+      orchestrator.image.tag: v9
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[?(@.name=="metadatadb-migrate")].command
+          value: ["/envector-orchestrator", "migrate"]
+      - equal:
+          path: spec.template.spec.initContainers[?(@.name=="metadatadb-migrate")].image
+          value: cryptolabinc/envector-orchestrator:v9
+      - contains:
+          path: spec.template.spec.initContainers[?(@.name=="metadatadb-migrate")].envFrom
+          content:
+            configMapRef:
+              name: RELEASE-NAME-envector-chart-orch-config
+      - contains:
+          path: spec.template.spec.initContainers[?(@.name=="metadatadb-migrate")].envFrom
+          content:
+            secretRef:
+              name: RELEASE-NAME-envector-chart-db-secret
+
+  # The service checks the schema its extraEnv selects, so the migration must
+  # apply that one; otherwise the service stops on an unversioned schema.
+  - it: applies the backend's extraEnv database overrides
+    template: templates/backend-deployment.yaml
+    set:
+      backend.extraEnv:
+        - name: ENVECTOR_DB_SCHEMA
+          value: tenant
+    asserts:
+      - contains:
+          path: spec.template.spec.initContainers[?(@.name=="metadatadb-migrate")].env
+          content:
+            name: ENVECTOR_DB_SCHEMA
+            value: tenant
+
+  - it: applies the orchestrator's extraEnv database overrides
+    template: templates/orchestrator-deployment.yaml
+    documentIndex: 1
+    set:
+      orchestrator.extraEnv:
+        - name: ENVECTOR_DB_SCHEMA
+          value: tenant
+    asserts:
+      - contains:
+          path: spec.template.spec.initContainers[?(@.name=="metadatadb-migrate")].env
+          content:
+            name: ENVECTOR_DB_SCHEMA
+            value: tenant
+
+  # Under the Istio CNI plugin the init container needs the DB port excluded
+  # from the traffic redirect, which only a pod annotation can do.
+  - it: adds the backend's pod annotations
+    template: templates/backend-deployment.yaml
+    set:
+      backend.podAnnotations:
+        traffic.sidecar.istio.io/excludeOutboundPorts: "5432"
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations["traffic.sidecar.istio.io/excludeOutboundPorts"]
+          value: "5432"
+
+  - it: adds the orchestrator's pod annotations
+    template: templates/orchestrator-deployment.yaml
+    documentIndex: 1
+    set:
+      orchestrator.podAnnotations:
+        traffic.sidecar.istio.io/excludeOutboundPorts: "5432"
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations["traffic.sidecar.istio.io/excludeOutboundPorts"]
+          value: "5432"
+
+  # Both services must migrate and query the same schema.
+  - it: gives the orchestrator the backend's schema
+    template: templates/configmap.yaml
+    set:
+      externalServices.metadatadb.schema: tenant
+    asserts:
+      - equal:
+          path: data.ENVECTOR_DB_SCHEMA
+          value: tenant
+        documentSelector:
+          path: metadata.name
+          value: RELEASE-NAME-envector-chart-backend-config
+      - equal:
+          path: data.ENVECTOR_DB_SCHEMA
+          value: tenant
+        documentSelector:
+          path: metadata.name
+          value: RELEASE-NAME-envector-chart-orch-config
+
+  - it: sends the migration span under its own service name when observability is enabled
+    templates:
+      - templates/backend-deployment.yaml
+      - templates/orchestrator-deployment.yaml
+    set:
+      observability.enabled: true
+      observability.endpoint: "http://otel-collector:4318"
+    asserts:
+      - contains:
+          path: spec.template.spec.initContainers[?(@.name=="metadatadb-migrate")].envFrom
+          content:
+            configMapRef:
+              name: RELEASE-NAME-envector-chart-otel-config
+        template: templates/backend-deployment.yaml
+      - contains:
+          path: spec.template.spec.initContainers[?(@.name=="metadatadb-migrate")].env
+          content:
+            name: OTEL_SERVICE_NAME
+            value: metadatadb-migrate
+        template: templates/backend-deployment.yaml
+      - contains:
+          path: spec.template.spec.initContainers[?(@.name=="metadatadb-migrate")].envFrom
+          content:
+            configMapRef:
+              name: RELEASE-NAME-envector-chart-otel-config
+        template: templates/orchestrator-deployment.yaml
+        documentIndex: 1
+      - contains:
+          path: spec.template.spec.initContainers[?(@.name=="metadatadb-migrate")].env
+          content:
+            name: OTEL_SERVICE_NAME
+            value: metadatadb-migrate
+        template: templates/orchestrator-deployment.yaml
+        documentIndex: 1
+
+  - it: migrates after the embedded postgres accepts connections
+    templates:
+      - templates/backend-deployment.yaml
+      - templates/orchestrator-deployment.yaml
+    set:
+      embeddedPostgres.enabled: true
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[0].name
+          value: wait-postgres
+        template: templates/backend-deployment.yaml
+      - equal:
+          path: spec.template.spec.initContainers[1].name
+          value: metadatadb-migrate
+        template: templates/backend-deployment.yaml
+      - equal:
+          path: spec.template.spec.initContainers[0].name
+          value: wait-postgres
+        template: templates/orchestrator-deployment.yaml
+        documentIndex: 1
+      - equal:
+          path: spec.template.spec.initContainers[1].name
+          value: metadatadb-migrate
+        template: templates/orchestrator-deployment.yaml
+        documentIndex: 1
+
+  - it: leaves the migration to a job or a DBA when disabled
+    templates:
+      - templates/backend-deployment.yaml
+      - templates/orchestrator-deployment.yaml
+    set:
+      metadatadbMigrate.enabled: false
+    asserts:
+      - notExists:
+          path: spec.template.spec.initContainers
+        template: templates/backend-deployment.yaml
+      - notExists:
+          path: spec.template.spec.initContainers
+        template: templates/orchestrator-deployment.yaml
+        documentIndex: 1
+
+  - it: accepts the string the Marketplace deployer passes
+    template: templates/orchestrator-deployment.yaml
+    documentIndex: 1
+    set:
+      metadatadbMigrate.enabled: "false"
+    asserts:
+      - notExists:
+          path: spec.template.spec.initContainers
+
+  # Helm stops at the first template that fails, which is the orchestrator's.
+  - it: rejects a value that is not a boolean instead of silently disabling the migration
+    template: templates/orchestrator-deployment.yaml
+    set:
+      metadatadbMigrate.enabled: "True"
+    asserts:
+      - failedTemplate:
+          errorMessage: metadatadbMigrate.enabled must be true or false
+
+  - it: rejects a scalar that would leave the migration on
+    template: templates/orchestrator-deployment.yaml
+    set:
+      metadatadbMigrate: false
+    asserts:
+      - failedTemplate:
+          errorMessage: "metadatadbMigrate must be a map such as {enabled: false}"

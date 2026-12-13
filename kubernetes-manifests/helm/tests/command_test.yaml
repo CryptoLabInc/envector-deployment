@@ -1,0 +1,31 @@
+suite: container command override
+set:
+  compute.license.token: "dummy-token"
+tests:
+  - it: keeps the image entrypoint when compute.command is empty
+    template: templates/compute-deployment.yaml
+    documentSelector: {path: kind, value: StatefulSet}
+    asserts:
+      - notExists: {path: "spec.template.spec.containers[0].command"}
+
+  - it: sets compute.command on the compute container
+    template: templates/compute-deployment.yaml
+    documentSelector: {path: kind, value: StatefulSet}
+    set:
+      compute.command: [taskset, -c, "0-7", /app/envector-compute]
+    asserts:
+      - equal: {path: "spec.template.spec.containers[0].command", value: [taskset, -c, "0-7", /app/envector-compute]}
+
+  - it: keeps the image entrypoint when orchestrator.command is empty
+    template: templates/orchestrator-deployment.yaml
+    documentSelector: {path: kind, value: StatefulSet}
+    asserts:
+      - notExists: {path: "spec.template.spec.containers[0].command"}
+
+  - it: sets orchestrator.command on the orchestrator container
+    template: templates/orchestrator-deployment.yaml
+    documentSelector: {path: kind, value: StatefulSet}
+    set:
+      orchestrator.command: [/envector-orchestrator]
+    asserts:
+      - equal: {path: "spec.template.spec.containers[0].command", value: [/envector-orchestrator]}

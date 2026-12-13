@@ -116,11 +116,11 @@ istioctl proxy-config listener "$BE.envector" --port 15006 -o json | grep -E 're
 BIP=$(kubectl -n envector get pod -l component=backend -o jsonpath='{.items[0].status.podIP}')
 kubectl -n envector run plain --rm -i --restart=Never \
   --image=curlimages/curl:8.10.1 --annotations sidecar.istio.io/inject=false -- \
-  curl -sS -m5 http://$BIP:8080/health || echo "REJECTED = mTLS enforced"
+  curl -sS -m5 http://$BIP:8080/health/live || echo "REJECTED = mTLS enforced"
 
 # (3) same request from a mesh (sidecar-injected) pod -> 200 (sidecar upgrades to mTLS)
 kubectl -n envector run mesh --rm -i --restart=Never --image=curlimages/curl:8.10.1 -- \
-  sh -c "sleep 8; curl -sS -m8 -o /dev/null -w '%{http_code}\n' http://ev-envector-chart-backend:8080/health"
+  sh -c "sleep 8; curl -sS -m8 -o /dev/null -w '%{http_code}\n' http://ev-envector-chart-backend:8080/health/live"
 ```
 
 Expected: (1) `requireClientCertificate: true`, `transportProtocol: tls` /
@@ -135,12 +135,12 @@ Expected: (1) `requireClientCertificate: true`, `transportProtocol: tls` /
    Before switching to STRICT, make absolutely sure **every pod in each
    StatefulSet has a sidecar** (they can break before ClusterIP services do).
    Verify this during the PERMISSIVE stage.
-2. **kms-tee (TEE)**: if you run kms-tee on k8s, terminating TLS in Envoy
+2. **kms-crypto (TEE)**: if you run kms-crypto on k8s, terminating TLS in Envoy
    **outside** the enclave breaks the confidentiality guarantee. **Exclude** the
-   kms↔kms-tee channel from the sidecar and use attested TLS (app-layer)
+   kms↔kms-crypto channel from the sidecar and use attested TLS (app-layer)
    terminated inside the enclave.
    ```yaml
-   # kms-tee pod template annotations
+   # kms-crypto pod template annotations
    sidecar.istio.io/inject: "false"
    ```
 3. **Datastores (PostgreSQL/S3/MinIO/Kafka)**: two cases.
@@ -151,7 +151,7 @@ Expected: (1) `requireClientCertificate: true`, `transportProtocol: tls` /
      are same-namespace StatefulSets, so the namespace label in step 2 **injects a
      sidecar and pulls them into the mesh**. That means namespace-wide STRICT
      applies to them too. Pick one of two options:
-     - **Exclude** them like kms-tee via `sidecar.istio.io/inject: "false"`
+     - **Exclude** them like kms-crypto via `sidecar.istio.io/inject: "false"`
        (keep app-level TLS/plaintext), or
      - Keep them in the mesh, but since Postgres/Kafka are non-HTTP protocols, be
        sure to verify mTLS negotiation and startup ordering during the PERMISSIVE
@@ -162,6 +162,26 @@ Expected: (1) `requireClientCertificate: true`, `transportProtocol: tls` /
 5. **Startup dial race**: apps that connect to other services immediately on boot
    may come up before the sidecar and fail. If needed, add to the pod:
    `proxy.istio.io/config: '{"holdApplicationUntilProxyStarts": true}'`.
+6. **Schema migration init container under the Istio CNI plugin**: the backend
+   and orchestrator pods run the `metadatadb-migrate` init container, which
+   connects to the DB. With the sidecar injection in step 2, it runs before
+   `istio-init` sets up the traffic redirect and reaches the DB. With the Istio
+   CNI plugin, the redirect is in place before any init container runs while no
+   proxy is up yet, so the init container fails after 30 connection attempts and
+   the pod stays in `Init:Error`. Exclude the DB port from the redirect:
+   ```yaml
+   backend:
+     podAnnotations:
+       traffic.sidecar.istio.io/excludeOutboundPorts: "5432"
+   orchestrator:
+     podAnnotations:
+       traffic.sidecar.istio.io/excludeOutboundPorts: "5432"
+   ```
+   The services' own DB traffic then bypasses the sidecar too, which an external
+   DB (item 3) already does by leaving the mesh. Alternatively, apply the schema
+   with a pre-deploy migration Job and set `metadatadbMigrate.enabled: false`.
+   Both modes were checked on kind (k8s 1.31) + Istio 1.22.8 with an external
+   Postgres.
 
 ---
 

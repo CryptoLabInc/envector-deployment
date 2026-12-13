@@ -217,6 +217,20 @@ Troubleshooting checklist
 - Private cluster: public ACME unreachable → issue via DNS-01
 - Node clock skew: causes ACME errors → sync with NTP
 
+## Network Isolation (NetworkPolicy)
+
+The chart's `networkPolicy.*` values restrict traffic for the enVector namespace; `scripts/start_envector_k8s.sh` enables them. The KMS and Keycloak run in namespaces of their own (`<namespace>-kms`, `<namespace>-keycloak`), so the three stacks cannot reach each other except that enVector and the KMS reach Keycloak. The SDK, outside the cluster, carries data between enVector and the KMS.
+
+- Deny all, except peers in the namespace and DNS.
+- The SDK reaches only the endpoint gRPC and health ports from outside.
+- The endpoint and audit reach the Keycloak namespaces (label `cryptolab.io/role: keycloak`) on 8080.
+- Backend, orchestrator, compute and shaper (and Alloy, through `networkPolicy.apiPodSelectors`) reach only the API server endpoints, and so does the sslip.io reconcile Job when `publicTls` derives the host.
+- With `publicTls.enabled`, outside traffic reaches bundled Keycloak on 8080 and 9000 (the Gateway's route and health check) and, with `publicTls.certManager.enabled`, cert-manager's HTTP-01 solver pods on 8089.
+- `networkPolicy.extraEgress` opens an external Postgres, MinIO, cloud-sql-proxy or ubbagent.
+- `networkPolicy.ingressControllerNamespace` admits an ingress controller.
+
+`scripts/start_envector_k8s.sh --kms` starts the KMS in `<namespace>-kms` with the KMS's `kms_stack.sh` (the envector images and bench limits come from `bench/values-kms.yaml`), all on TLS, and emits `HE_KMS_CA_FILE`; `--kms-notls` starts it in the KMS's plaintext development mode instead, for local development only; `--keycloak` starts Keycloak in `<namespace>-keycloak` through `keycloak/keycloak_stack.sh` and turns auth on in enVector and the KMS. KMS installation and operation: the KMS README. Check the isolation with `scripts/check_stack_isolation.sh k3s <namespace>`.
+
 ## Notes
 - backend waits for external storage and compute to be reachable before starting.
 - endpoint waits for backend and orchestrator to be reachable before starting.

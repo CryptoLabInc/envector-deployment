@@ -1,0 +1,150 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- $np := .Values.networkPolicy }}
+{{- if or (not $np.podCIDRs) (not $np.apiServer) }}
+{{- fail "networkPolicy.enabled needs networkPolicy.podCIDRs and networkPolicy.apiServer (scripts/start_envector_k8s.sh reads them from the cluster)" }}
+{{- end }}
+{{- $app := include "envector-chart.fullname" . }}
+{{- $publicTls := eq (toString .Values.publicTls.enabled) "true" }}
+{{- $bundledKeycloak := eq (toString .Values.bundledKeycloak.enabled) "true" }}
+# Every pod of the namespace, the monitoring chart's too: peers in the namespace and DNS only, then the rules below.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $app }}-namespace
+  labels:
+    {{- include "envector-chart.labels" . | nindent 4 }}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from: [{podSelector: {}}]
+  egress:
+    - to: [{podSelector: {}}]
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+          podSelector: {matchLabels: {k8s-app: kube-dns}}
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+    {{- with $np.extraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+---
+# The endpoint is the one entry from outside the cluster (the SDK through NodePort, the kubelet).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $app }}-endpoint-ingress
+  labels:
+    {{- include "envector-chart.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels: {app: {{ $app }}, component: {{ include "envector-chart.endpointName" . }}}
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{ipBlock: {cidr: 0.0.0.0/0, except: {{ toJson $np.podCIDRs }}}}]
+      ports:
+        - {protocol: TCP, port: {{ .Values.endpoint.service.port | default 50050 }}}
+        - {protocol: TCP, port: {{ .Values.endpoint.health.port | default 8080 }}}
+    {{- with $np.ingressControllerNamespace }}
+    - from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: {{ . }}}}}]
+      ports:
+        - {protocol: TCP, port: {{ $.Values.endpoint.service.port | default 50050 }}}
+        - {protocol: TCP, port: {{ $.Values.endpoint.health.port | default 8080 }}}
+    {{- end }}
+---
+# The token issuer's keys, for the endpoint and audit.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $app }}-keycloak-egress
+  labels:
+    {{- include "envector-chart.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchExpressions:
+      - {key: component, operator: In, values: [{{ include "envector-chart.endpointName" . }}, {{ include "envector-chart.auditName" . }}]}
+  policyTypes: [Egress]
+  egress:
+    - to: [{namespaceSelector: {matchLabels: {cryptolab.io/role: keycloak}}}]
+      ports: [{protocol: TCP, port: {{ $np.keycloakPort }}}]
+---
+# Leader election, pod lists and the sslip.io reconcile Job go to the API server endpoints themselves, so NodePorts on the nodes stay closed.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $app }}-api-egress
+  labels:
+    {{- include "envector-chart.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchExpressions:
+      - key: component
+        operator: In
+        values:
+          - {{ include "envector-chart.backendName" . }}
+          - {{ include "envector-chart.orchestratorName" . }}
+          - {{ include "envector-chart.computeName" . }}
+          - {{ include "envector-chart.shaperName" . }}
+          {{- if eq (include "envector-chart.publicTlsAutoSslip" .) "true" }}
+          - sslip-reconcile
+          {{- end }}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        {{- range $np.apiServer }}
+        - ipBlock: {cidr: {{ . }}/32}
+        {{- end }}
+      ports: [{protocol: TCP, port: {{ $np.apiServerPort }}}]
+{{- if and $publicTls $bundledKeycloak }}
+---
+# The Gateway routes the token endpoint to Keycloak (8080) and health-checks its management port (9000).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $app }}-keycloak-ingress
+  labels:
+    {{- include "envector-chart.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels: {app: {{ $app }}, component: keycloak}
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{ipBlock: {cidr: 0.0.0.0/0, except: {{ toJson $np.podCIDRs }}}}]
+      ports: [{protocol: TCP, port: 8080}, {protocol: TCP, port: 9000}]
+{{- end }}
+{{- if and $publicTls (eq (toString .Values.publicTls.certManager.enabled) "true") }}
+---
+# The ACME server reaches cert-manager's HTTP-01 solver pods, which cert-manager starts in this namespace, through the Gateway.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $app }}-acme-solver-ingress
+  labels:
+    {{- include "envector-chart.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels: {acme.cert-manager.io/http01-solver: "true"}
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{ipBlock: {cidr: 0.0.0.0/0, except: {{ toJson $np.podCIDRs }}}}]
+      ports: [{protocol: TCP, port: 8089}]
+{{- end }}
+{{- range $i, $selector := $np.apiPodSelectors }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $app }}-api-egress-{{ $i }}
+  labels:
+    {{- include "envector-chart.labels" $ | nindent 4 }}
+spec:
+  podSelector:
+    {{- toYaml $selector | nindent 4 }}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        {{- range $np.apiServer }}
+        - ipBlock: {cidr: {{ . }}/32}
+        {{- end }}
+      ports: [{protocol: TCP, port: {{ $np.apiServerPort }}}]
+{{- end }}
+{{- end }}

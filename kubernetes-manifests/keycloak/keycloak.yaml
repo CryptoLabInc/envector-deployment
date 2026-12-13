@@ -1,0 +1,149 @@
+# A development Keycloak and its Postgres, applied by keycloak_stack.sh with the ConfigMaps keycloak-realms and
+# keycloak-hostname (KC_HOSTNAME, the token issuer) and the Secret keycloak-admin. Keycloak is the one service of
+# this namespace other namespaces and the SDK may reach; its Postgres takes only Keycloak.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: keycloak-db
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: keycloak-db
+spec:
+  selector: {app.kubernetes.io/component: keycloak-db}
+  ports:
+    - port: 5432
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: keycloak-db
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app.kubernetes.io/component: keycloak-db}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/component: keycloak-db}
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:16.16-trixie
+          env:
+            - {name: POSTGRES_DB, value: keycloak}
+            - {name: POSTGRES_USER, value: keycloak}
+            - {name: POSTGRES_PASSWORD, value: keycloak}
+            # The volume root holds lost+found on some provisioners, which initdb refuses.
+            - {name: PGDATA, value: /var/lib/postgresql/data/pgdata}
+          ports:
+            - containerPort: 5432
+          readinessProbe:
+            exec:
+              command: [pg_isready, -U, keycloak, -d, keycloak]
+            periodSeconds: 5
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/postgresql/data}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: keycloak-db
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: keycloak
+spec:
+  type: NodePort
+  selector: {app.kubernetes.io/component: keycloak}
+  ports:
+    - name: http
+      port: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: keycloak
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app.kubernetes.io/component: keycloak}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/component: keycloak}
+    spec:
+      containers:
+        - name: keycloak
+          image: quay.io/keycloak/keycloak:26.8.2
+          # Production mode on Postgres, so the realms survive a restart; the import is skipped once they exist.
+          args: [start, --import-realm]
+          envFrom:
+            - configMapRef:
+                name: keycloak-hostname
+          env:
+            - {name: KC_BOOTSTRAP_ADMIN_USERNAME, valueFrom: {secretKeyRef: {name: keycloak-admin, key: username}}}
+            - {name: KC_BOOTSTRAP_ADMIN_PASSWORD, valueFrom: {secretKeyRef: {name: keycloak-admin, key: password}}}
+            - {name: KC_HTTP_ENABLED, value: "true"}
+            - {name: KC_HOSTNAME_STRICT, value: "false"}
+            - {name: KC_DB, value: postgres}
+            - {name: KC_DB_URL_HOST, value: keycloak-db}
+            - {name: KC_DB_URL_PORT, value: "5432"}
+            - {name: KC_DB_URL_DATABASE, value: keycloak}
+            - {name: KC_DB_USERNAME, value: keycloak}
+            - {name: KC_DB_PASSWORD, value: keycloak}
+          ports:
+            - {name: http, containerPort: 8080}
+          readinessProbe:
+            httpGet: {path: /realms/master, port: http}
+            periodSeconds: 5
+            failureThreshold: 60
+          volumeMounts:
+            - {name: realms, mountPath: /opt/keycloak/data/import, readOnly: true}
+      volumes:
+        - name: realms
+          configMap:
+            name: keycloak-realms
+---
+# Every pod: no ingress, egress to the cluster DNS only; the policies below add each component's peers.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+          podSelector: {matchLabels: {k8s-app: kube-dns}}
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: keycloak
+spec:
+  podSelector: {matchLabels: {app.kubernetes.io/component: keycloak}}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - ports: [{protocol: TCP, port: 8080}]
+  egress:
+    - to: [{podSelector: {matchLabels: {app.kubernetes.io/component: keycloak-db}}}]
+      ports: [{protocol: TCP, port: 5432}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: keycloak-db
+spec:
+  podSelector: {matchLabels: {app.kubernetes.io/component: keycloak-db}}
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{podSelector: {matchLabels: {app.kubernetes.io/component: keycloak}}}]
+      ports: [{protocol: TCP, port: 5432}]

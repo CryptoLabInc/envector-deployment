@@ -1,0 +1,19 @@
+# envector's KMS images and benchmark limits for the k3s nightly, applied after the KMS's
+# deployment/helm/kms/dev/values.yaml by its kms_stack.sh. start_envector_k8s.sh sets the image tags.
+image:
+  repository: cryptolabinc/envector-kms-control
+  pullPolicy: Always
+rateLimit:
+  read: {rps: 2000, burst: 4000}
+  metadataCipherDecrypt: {rps: 2000, burst: 4000}
+# Quoted: YAML reads a bare off as false, which keeps the default block mode.
+metadataCipherDecryptLimit: {mode: "off"}
+# The benchmark derives its KMS key from the same seed as its local key (seed_keys.py --kms).
+allowSeededKeygen: true
+resources: null
+crypto:
+  inCluster:
+    image:
+      repository: cryptolabinc/envector-kms-crypto
+      pullPolicy: Always
+    resources: {}

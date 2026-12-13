@@ -50,14 +50,16 @@ spec:
         component: embedded-postgres
     spec:
       serviceAccountName: {{ include "envector-chart.serviceAccountName" . }}
+      # Pod-level override honors the opt-out even with serviceAccount.create=false,
+      # where the chart does not own (and cannot modify) the externally managed SA.
+      automountServiceAccountToken: {{ dig "automountServiceAccountToken" true .Values.serviceAccount }}
       securityContext:
-        runAsUser: 0
-        runAsGroup: 0
-        fsGroup: 999
+        fsGroup: {{ .Values.embeddedPostgres.securityContext.fsGroup }}
       containers:
         - name: postgres
           image: "{{ .Values.embeddedPostgres.image.repository }}:{{ .Values.embeddedPostgres.image.tag }}"
           imagePullPolicy: IfNotPresent
+          {{- include "envector-chart.restrictedSecurityContext" .Values.embeddedPostgres.securityContext.runAsUser | nindent 10 }}
           ports:
             - containerPort: 5432
           envFrom:

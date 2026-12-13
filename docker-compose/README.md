@@ -9,9 +9,35 @@ envector-endpoint:      cryptolabinc/envector-endpoint:${VERSION_TAG}
 envector-backend:       cryptolabinc/envector-backend:${VERSION_TAG}
 envector-orchestrator:  cryptolabinc/envector-orchestrator:${VERSION_TAG}
 envector-compute:       cryptolabinc/envector-compute:${VERSION_TAG}
-postgres:               postgres:14.9
-minio:                  minio/minio:RELEASE.2023-03-20T20-16-18Z
+postgres:               postgres:16.16-trixie
+minio:                  cryptolabinc/minio:2025-10-15-go1.26.11
 ```
+
+PostgreSQL 16 does not start on a data directory written by PostgreSQL 14, and every
+Compose stack that ran `postgres:14.9` has one. By default the metadata Postgres keeps it in
+an anonymous volume, which Compose reattaches when it recreates the container for the new
+image. With `--keycloak` or `--audit` it is in the bind mount `./volumes/pgdata`, and
+Keycloak keeps its own in the Keycloak database volume. Stop the stack with
+`./start_envector.sh --down --down-volumes`, delete `./volumes/pgdata` if it exists, and
+start it again; Keycloak imports its realm again on start. This is a full reset: it also
+removes the KMS shares and pins in `.kms/`.
+
+The `cryptolabinc/envector-*` images are private, so run `docker login` before the
+first `docker compose up`. MinIO is ours too — Docker Hub deleted the upstream
+`minio/minio` repository — but that one is public and needs no login.
+
+These Compose files require all five application service images (endpoint,
+backend, orchestrator, shaper, and compute, including GPU variants) to include
+the `healthcheck` subcommand introduced in PR #2638. Set `VERSION_TAG` to a
+compatible build before starting the stack. Do not use `latest` until a stable
+release containing that change has been published: the release workflow updates
+`latest` only for stable SemVer releases, so it can still select older binaries.
+
+Older binaries can treat the `healthcheck` argument as normal service startup,
+launching another service process on every probe instead of checking readiness.
+When rolling back to an image without this subcommand, restore the Compose files
+from that same release as well; changing image tags alone is not a compatible
+rollback.
 
 ## 🧩 Compose File Layout
 
@@ -79,6 +105,20 @@ Recommended (helper script in this directory):
 # Print merged compose config (no containers started)
 ./start_envector.sh --config
 
+# Keycloak (project <project>-keycloak, own Postgres) with endpoint token auth;
+# implied by --audit
+./start_envector.sh --keycloak
+
+# KMS as its own compose project <project>-kms (kms_stack.sh in the exported HE_KMS_COMPOSE_DIR: TLS, lifecycle journal).
+# Prints HE_KMS_GRPC_ADDRESS, HE_KMS_HTTP_ADDRESS and HE_KMS_CA_FILE; state is kept in ./.kms/
+# (development only). Variants: --kms-bao, --kms-audit, --kms-file FILE.
+# Start order is Keycloak, KMS, envector. KMS installation and operation:
+# the KMS README
+./start_envector.sh --kms --keycloak
+
+# Publish ports on another address for an SDK on another host (default 127.0.0.1)
+./start_envector.sh --publish-address 192.0.2.10
+
 # GPU override (requires NVIDIA Container Toolkit)
 ./start_envector.sh --gpu
 
@@ -99,12 +139,11 @@ Recommended (helper script in this directory):
 # e.g., ./start_envector.sh -p my-envector --down
 # Remove volumes as well when stopping
 ./start_envector.sh --down --down-volumes
-# NOTE: --down-volumes drops docker named/anonymous volumes. With --keycloak/--audit
-# the Keycloak/metadata Postgres deliberately uses a host bind mount
-# (${DOCKER_VOLUME_DIRECTORY:-./volumes}/pgdata) that survives `down -v`, so routine
-# volume cleanup can't wipe the realm/user/client + envector metadata. A full reset is
-# an explicit delete of that path:
-#   rm -rf ./volumes/pgdata   # or $DOCKER_VOLUME_DIRECTORY/pgdata if overridden
+# NOTE: --down stops envector, then the KMS and Keycloak projects and keeps their volumes
+# and the KMS shares and pins. --down-volumes also removes them (the Keycloak realm
+# database and, in .kms/, the KMS shares and pins). With --keycloak/--audit the envector
+# metadata Postgres uses a host bind mount (${DOCKER_VOLUME_DIRECTORY:-./volumes}/pgdata)
+# that survives `down -v`; a full reset deletes that path: rm -rf ./volumes/pgdata
 ```
 
 Advanced (manual docker compose -f):
@@ -137,7 +176,7 @@ docker compose \
 HTTP health endpoints:
 
 ```bash
-curl http://localhost:${ENVECTOR_HTTP_HEALTH_HOST_PORT:-18080}/health
+curl http://localhost:${ENVECTOR_HTTP_HEALTH_HOST_PORT:-18080}/health/live
 curl http://localhost:${ENVECTOR_HTTP_HEALTH_HOST_PORT:-18080}/health/ready
 ```
 
@@ -184,6 +223,13 @@ Change the log destination with `--log-file`:
 ./start_envector.sh --log-file ./docker-logs/my-run.log
 ```
 
+Without `--log-file` the default is `./docker-logs-<compose-project>.log`, so two
+projects started from the same directory do not write into one file.
+
+The log collector runs in the background as its own process group, tracked by a
+pid file keyed to the compose project, so `--down` and the next `up` both
+terminate the previous collector. Turn it off with `--no-log-file`.
+
 Redirect logs if you prefer:
 
 ```bash
@@ -215,9 +261,8 @@ docker compose down
 ./start_envector.sh --down
 # Remove volumes (docker named/anonymous only)
 ./start_envector.sh --down --down-volumes
-# With --keycloak/--audit the Keycloak/metadata Postgres deliberately uses a host bind
-# mount that survives `down -v` (protecting the realm/user + metadata from routine cleanup).
-# A full reset is an explicit delete: rm -rf ./volumes/pgdata (or $DOCKER_VOLUME_DIRECTORY/pgdata)
+# Also removes the Keycloak realm database and the KMS shares and pins (.kms/); the metadata
+# Postgres bind mount of --keycloak/--audit stays: rm -rf ./volumes/pgdata for a full reset
 ```
 
 Remove any extra compose files from the command when taking down layers you did not start. For example, if you launched GPU override:

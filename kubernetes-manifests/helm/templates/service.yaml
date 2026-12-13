@@ -1,11 +1,14 @@
 # envector-chart/templates/service.yaml
 {{- /* dig defaults only when the key is absent; an explicit "" disables election. */ -}}
 {{- $electionBackend := dig "election" "backend" "k8s-lease" .Values.orchestrator }}
-{{- $orchestratorLeaderOnlyHA := and (eq $electionBackend "k8s-lease") (gt (int (.Values.orchestrator.replicas | default 1)) 1) }}
-{{- /* Leader-only for any k8s-lease backend, incl. replicas=1. Keep in sync with backend-deployment.yaml. */ -}}
+{{- /* Backend, orchestrator and shaper select the leader-labeled pod for any
+       k8s-lease backend, incl. replicas=1: their readiness probe passes on a
+       standby, so the label is what keeps traffic on the leader. Compute turns
+       HA off at replicas=1. */ -}}
+{{- $orchestratorSelectsLeader := eq $electionBackend "k8s-lease" }}
 {{- $backendLeaderOnlyHA := eq (dig "election" "backend" "k8s-lease" .Values.backend) "k8s-lease" }}
 {{- $computeLeaderOnlyHA := and (eq (.Values.compute.election.backend | default "") "k8s-lease") (gt (int (.Values.compute.replicas | default 1)) 1) }}
-{{- $shaperLeaderOnlyHA := and (eq (.Values.shaper.election.backend | default "") "k8s-lease") (gt (int (.Values.shaper.replicas | default 1)) 1) }}
+{{- $shaperSelectsLeader := eq (.Values.shaper.election.backend | default "") "k8s-lease" }}
 ---
 apiVersion: v1
 kind: Service
@@ -25,6 +28,12 @@ spec:
       name: grpc
       targetPort: {{ .Values.endpoint.service.port | default 50050 }}
       protocol: TCP
+      {{- /* publicTls.enabled arrives as a string via Marketplace --set; compare
+             on toString so a schema "false" default does not force h2c. */}}
+      {{- if or .Values.endpoint.service.grpcAppProtocol (eq (toString .Values.publicTls.enabled) "true") }}
+      {{- /* h2c => GKE Gateway sends cleartext HTTP/2 to the pod (no backend TLS). */}}
+      appProtocol: {{ .Values.endpoint.service.grpcAppProtocol | default "kubernetes.io/h2c" }}
+      {{- end }}
       {{- if and (eq (.Values.endpoint.service.type | default "ClusterIP") "NodePort") .Values.endpoint.service.nodePort }}
       nodePort: {{ .Values.endpoint.service.nodePort }}
       {{- end }}
@@ -88,7 +97,7 @@ spec:
   selector:
     app: {{ include "envector-chart.fullname" . }}
     component: {{ include "envector-chart.orchestratorName" . }}
-    {{- if $orchestratorLeaderOnlyHA }}
+    {{- if $orchestratorSelectsLeader }}
     envector.ai/orchestrator-leader: "true"
     {{- end }}
 ---
@@ -132,7 +141,7 @@ spec:
   selector:
     app: {{ include "envector-chart.fullname" . }}
     component: {{ include "envector-chart.shaperName" . }}
-    {{- if $shaperLeaderOnlyHA }}
+    {{- if $shaperSelectsLeader }}
     envector.ai/shaper-leader: "true"
     {{- end }}
 {{- end }}
@@ -151,6 +160,10 @@ spec:
     - port: {{ .Values.audit.service.port | default 50052 }}
       name: grpc
       targetPort: {{ .Values.audit.service.port | default 50052 }}
+      protocol: TCP
+    - port: {{ .Values.audit.service.httpPort | default 58052 }}
+      name: http
+      targetPort: {{ .Values.audit.service.httpPort | default 58052 }}
       protocol: TCP
   selector:
     app: {{ include "envector-chart.fullname" . }}

@@ -1,6 +1,16 @@
 {{- /* dig defaults only when the key is absent; an explicit "" disables election. */ -}}
 {{- $electionBackend := dig "election" "backend" "k8s-lease" .Values.orchestrator }}
+{{- $embeddedPostgres := eq (toString .Values.embeddedPostgres.enabled) "true" }}
+{{- $embeddedMinio := eq (toString .Values.embeddedMinio.enabled) "true" }}
+{{- $metadatadbMigrate := include "envector-chart.metadatadbMigrate" . }}
 {{- $orchestratorLeaderOnlyHA := and (eq $electionBackend "k8s-lease") (gt (int (.Values.orchestrator.replicas | default 1)) 1) }}
+{{- /* default applies per key, so a partial override can break the ordering the orchestrator checks at startup. */ -}}
+{{- $leaseDurationSeconds := int (.Values.orchestrator.election.leaseDurationSeconds | default 15) }}
+{{- $renewDeadlineSeconds := int (.Values.orchestrator.election.renewDeadlineSeconds | default 10) }}
+{{- $retryPeriodSeconds := int (.Values.orchestrator.election.retryPeriodSeconds | default 2) }}
+{{- if and (eq $electionBackend "k8s-lease") (not (and (lt $retryPeriodSeconds $renewDeadlineSeconds) (lt $renewDeadlineSeconds $leaseDurationSeconds))) }}
+{{- fail (printf "orchestrator.election requires retryPeriodSeconds < renewDeadlineSeconds < leaseDurationSeconds, got %d/%d/%d" $retryPeriodSeconds $renewDeadlineSeconds $leaseDurationSeconds) }}
+{{- end }}
 # Headless service
 apiVersion: v1
 kind: Service
@@ -46,6 +56,10 @@ spec:
   template:
     metadata:
       annotations:
+        resource.opentelemetry.io/service.name: envector-orchestrator
+        {{- with .Values.orchestrator.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
         checksum/configmap: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
         {{- if and (not .Values.externalSecrets.dbSecret.enabled) (eq (.Values.existingSecrets.dbSecret | default "") "") }}
         checksum/secret-db: {{ include (print $.Template.BasePath "/secret-db.yaml") . | sha256sum }}
@@ -67,7 +81,7 @@ spec:
         {{- end }}
     spec:
       serviceAccountName: {{ include "envector-chart.serviceAccountName" . }}
-      automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken | default true }}
+      automountServiceAccountToken: {{ dig "automountServiceAccountToken" true .Values.serviceAccount }}
       {{- if .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- range .Values.imagePullSecrets }}
@@ -98,23 +112,33 @@ spec:
       tolerations:
         {{- toYaml .Values.orchestrator.tolerations | nindent 8 }}
       {{- end }}
-      {{- if or (eq (toString .Values.embeddedPostgres.enabled) "true") (eq (toString .Values.embeddedMinio.enabled) "true") }}
+      {{- if or $embeddedPostgres $embeddedMinio $metadatadbMigrate }}
       initContainers:
-        {{- if eq (toString .Values.embeddedPostgres.enabled) "true" }}
+        {{- if $embeddedPostgres }}
         - name: wait-postgres
-          image: "{{ .Values.busybox.image.repository }}:{{ .Values.busybox.image.tag }}"
+          image: "{{ include "envector-chart.image" (dict "image" .Values.busybox.image "digest" .Values.busybox.image.digest) }}"
+          {{- include "envector-chart.restrictedSecurityContext" 65534 | nindent 10 }}
           command: ["sh", "-c", "until nc -z {{ include "envector-chart.fullname" . }}-embedded-pg 5432; do echo waiting for postgres; sleep 2; done"]
         {{- end }}
-        {{- if eq (toString .Values.embeddedMinio.enabled) "true" }}
+        {{- if $metadatadbMigrate }}
+        {{- include "envector-chart.metadatadbMigrateContainer" (dict "root" . "image" .Values.orchestrator.image "extraEnv" .Values.orchestrator.extraEnv "command" (list "/envector-orchestrator" "migrate") "config" (printf "%s-%s-config" (include "envector-chart.fullname" .) (include "envector-chart.orchestratorName" .))) | nindent 8 }}
+        {{- end }}
+        {{- if $embeddedMinio }}
         - name: wait-minio
-          image: "{{ .Values.busybox.image.repository }}:{{ .Values.busybox.image.tag }}"
+          image: "{{ include "envector-chart.image" (dict "image" .Values.busybox.image "digest" .Values.busybox.image.digest) }}"
+          {{- include "envector-chart.restrictedSecurityContext" 65534 | nindent 10 }}
           command: ["sh", "-c", "until nc -z {{ include "envector-chart.fullname" . }}-embedded-minio 9000; do echo waiting for minio; sleep 2; done"]
         {{- end }}
       {{- end }}
       containers:
-        - name: {{ include "envector-chart.orchestratorName" . }}
-          image: "{{ .Values.orchestrator.image.repository }}:{{ .Values.orchestrator.image.tag }}"
+        - name: envector-orchestrator
+          image: "{{ include "envector-chart.image" (dict "image" .Values.orchestrator.image "digest" .Values.orchestrator.image.digest) }}"
           imagePullPolicy: {{ .Values.orchestrator.image.pullPolicy }}
+          {{- with .Values.orchestrator.command }}
+          command:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- include "envector-chart.nonRootSecurityContext" . | nindent 10 }}
           ports:
             - containerPort: {{ .Values.orchestrator.service.port | default 25121 }}
             - name: http-health
@@ -130,11 +154,7 @@ spec:
             failureThreshold: {{ .Values.orchestrator.health.liveness.failureThreshold }}
           readinessProbe:
             httpGet:
-              {{- if $orchestratorLeaderOnlyHA }}
-              path: /health/pod-ready
-              {{- else }}
               path: {{ .Values.orchestrator.health.readiness.path }}
-              {{- end }}
               port: http-health
             initialDelaySeconds: {{ .Values.orchestrator.health.readiness.initialDelaySeconds }}
             periodSeconds: {{ .Values.orchestrator.health.readiness.periodSeconds }}
@@ -189,16 +209,17 @@ spec:
             - name: ENVECTOR_ORCHESTRATOR_LEASE_NAME
               value: {{ .Values.orchestrator.election.leaseName | default "envector-orchestrator" | quote }}
             - name: ENVECTOR_ORCHESTRATOR_LEASE_DURATION_SECONDS
-              value: {{ .Values.orchestrator.election.leaseDurationSeconds | default 6 | quote }}
+              value: {{ $leaseDurationSeconds | quote }}
             - name: ENVECTOR_ORCHESTRATOR_RENEW_DEADLINE_SECONDS
-              value: {{ .Values.orchestrator.election.renewDeadlineSeconds | default 4 | quote }}
+              value: {{ $renewDeadlineSeconds | quote }}
             - name: ENVECTOR_ORCHESTRATOR_RETRY_PERIOD_SECONDS
-              value: {{ .Values.orchestrator.election.retryPeriodSeconds | default 1 | quote }}
+              value: {{ $retryPeriodSeconds | quote }}
             - name: ENVECTOR_HTTP_HEALTH_PORT
               value: {{ .Values.orchestrator.health.port | quote }}
-            {{- if .Values.observability.enabled }}
             - name: OTEL_SERVICE_NAME
-              value: {{ include "envector-chart.orchestratorName" . | quote }}
+              value: envector-orchestrator
+            {{- with .Values.orchestrator.extraEnv }}
+            {{- toYaml . | nindent 12 }}
             {{- end }}
           {{- if .Values.orchestrator.resources }}
           resources:

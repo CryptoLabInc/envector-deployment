@@ -50,15 +50,191 @@ data:
   {{- else }}
   ENVECTOR_ADMIN_API_ENABLED: "true"
   {{- end }}
-  ENVECTOR_AUTH_ROLE_CLAIM: {{ .Values.endpoint.auth.roleClaim | default "envector_roles" | quote }}
+  {{- /* Principal claim: on the bundled-Keycloak path PIN it to the mapper's
+         immutable `principal_id` output; do NOT inherit a BYO endpoint.auth.principalClaim
+         (e.g. preferred_username/email) that may be left over from a prior external-OIDC
+         config, because ownership/audit identities must bind to an immutable subject the
+         user cannot change. On the external/BYO path use endpoint.auth.principalClaim
+         (defaulting to principal_id). Emitted once here to avoid a duplicate map key. */}}
+  {{- if eq (toString .Values.bundledKeycloak.enabled) "true" }}
+  ENVECTOR_AUTH_PRINCIPAL_CLAIM: "principal_id"
+  {{- else }}
   ENVECTOR_AUTH_PRINCIPAL_CLAIM: {{ .Values.endpoint.auth.principalClaim | default "principal_id" | quote }}
-  ENVECTOR_AUTH_CAPABILITY_POLICY_JSON: {{ .Values.endpoint.auth.capabilityPolicyJson | default "" | quote }}
+  {{- end }}
   ENVECTOR_JWT_LEEWAY_SECONDS: {{ .Values.endpoint.auth.jwtLeewaySeconds | default 0 | quote }}
-  {{- if .Values.endpoint.auth.enabled }}
+  {{- /* Opt-in fallback role for role-less validated tokens (ENVECTOR_AUTH_DEFAULT_ROLE).
+         Common to every auth mode (bundled / external / disabled) and independent of
+         the per-branch capability policy, so emit it once here. Empty = off /
+         deny-by-default: role-less tokens stay rejected. */}}
+  ENVECTOR_AUTH_DEFAULT_ROLE: {{ .Values.endpoint.auth.defaultRole | default "" | quote }}
+  {{- if eq (toString .Values.bundledKeycloak.enabled) "true" }}
+  {{- /* Bundled Keycloak: auto-wire iss/jwks.
+         bundledKeycloak.enabled arrives as a string via Marketplace --set, so
+         compare on toString ("false" default must not enable this branch). */}}
+  {{- $kcName := printf "%s-keycloak" (include "envector-chart.fullname" .) }}
+  {{- $kcPort := .Values.bundledKeycloak.service.port | default 8080 }}
+  {{- $kcRealm := .Values.bundledKeycloak.realm }}
+  {{- $kcInternalURL := printf "http://%s.%s.svc.cluster.local:%v" $kcName .Release.Namespace $kcPort }}
+  {{- /* Derive the issuer to match whatever hostname Keycloak stamps into the
+         token `iss` (KC_HOSTNAME, see keycloak.yaml). The endpoint validates
+         `iss` LITERALLY, so a mismatch rejects every externally obtained token.
+         JWKS is always fetched by the endpoint over the cluster-internal Service
+         URL to avoid a hairpin through the external LB. Three cases, in priority:
+           1. publicTls on  -> Keycloak KC_HOSTNAME = publicTls.host, so the
+              public issuer https://<publicTls.host>/realms/<realm>.
+           2. publicTls off but bundledKeycloak.hostname is set -> Keycloak
+              KC_HOSTNAME = bundledKeycloak.hostname (keycloak.yaml sets it for
+              ANY non-empty hostname, independent of externalService), so tokens
+              obtained via that host — whether through this chart's externalService
+              LB OR the operator's own ingress/proxy — carry
+              https://<hostname>/realms/<realm>; the endpoint must expect that
+              external issuer, not the internal Service URL. This condition is
+              deliberately decoupled from externalService.enabled so KC_HOSTNAME
+              and the endpoint's expected issuer stay in agreement even when
+              Keycloak is fronted by an ingress this chart does not manage.
+           3. otherwise (internal-only eval) -> the internal Service URL. */}}
+  {{- /* Effective public host: the operator-set publicTls.host, or the sslip.io
+         live-Gateway sslip.io host (or the sentinel on a first install) when the
+         one-click auto-derive path is active. On a first install the reconcile Job
+         (sslip-reconcile-job.yaml) rewrites this issuer on the LIVE ConfigMap to the
+         real <ip>.sslip.io and restarts the endpoint, since a ConfigMap value
+         consumed via envFrom does NOT hot-reload. */}}
+  {{- $kcEffectiveHost := include "envector-chart.publicTlsEffectiveHost" . }}
+  {{- $kcPublicOn := and (eq (toString .Values.publicTls.enabled) "true") $kcEffectiveHost }}
+  {{- $kcExternalHost := .Values.bundledKeycloak.hostname | default "" }}
+  {{- $kcIssuer := printf "%s/realms/%s" $kcInternalURL $kcRealm }}
+  {{- if $kcPublicOn }}
+  {{- $kcIssuer = printf "https://%s/realms/%s" $kcEffectiveHost $kcRealm }}
+  {{- else if $kcExternalHost }}
+  {{- $kcIssuer = printf "https://%s/realms/%s" $kcExternalHost $kcRealm }}
+  {{- end }}
+  ENVECTOR_AUTH_OIDC_ISSUER: {{ $kcIssuer | quote }}
+  {{- /* SECURITY (fail closed): the endpoint only validates the token `aud` claim
+         when at least one allowed audience is configured (services/internal/auth/
+         token.go). An empty bundledKeycloak.audience would make the endpoint SKIP
+         audience validation while the bootstrap Job also injects no meaningful aud —
+         so any token this Keycloak signs with an accepted role is accepted. Require a
+         non-empty audience (default "envector"; only an explicit --set can clear it). */}}
+  {{- if not (.Values.bundledKeycloak.audience | default "" | toString | trim) }}
+  {{- fail "bundledKeycloak.enabled=true but bundledKeycloak.audience is empty. The audience mapper would inject no `aud` and the endpoint would SKIP audience validation, accepting any token this Keycloak signs with an accepted role. Set bundledKeycloak.audience (default: envector)." }}
+  {{- end }}
+  ENVECTOR_AUTH_ALLOWED_AUDIENCES: {{ .Values.bundledKeycloak.audience | quote }}
+  ENVECTOR_AUTH_JWKS_URL: {{ printf "%s/realms/%s/protocol/openid-connect/certs" $kcInternalURL $kcRealm | quote }}
+  {{- /* NOTE: ENVECTOR_AUTH_PRINCIPAL_CLAIM is pinned to the bundled mapper's
+         immutable `principal_id` at the top of this ConfigMap (bundled branch),
+         NOT inherited from endpoint.auth.principalClaim — see that block. */}}
+  {{- /* Read the claim the bundled roles mapper emits (default envector_roles),
+         not endpoint.auth.roleClaim, so a changed bundledKeycloak.rolesClaim
+         still lines up with the token. */}}
+  ENVECTOR_AUTH_ROLE_CLAIM: {{ .Values.bundledKeycloak.rolesClaim | default "envector_roles" | quote }}
+  {{- /* The bundled bootstrap grants envector_reader/writer/admin, but the
+         endpoint's built-in DefaultCapabilityPolicy only knows security/ops/app
+         roles, so a bundled admin token would map to zero capabilities ->
+         PermissionDenied. When the operator did not supply an explicit policy,
+         inject a default that maps the bundled roles to real capabilities.
+         Trim before the truthiness check: a whitespace-only value is truthy to Helm
+         but the endpoint trims the rendered env var back to empty downstream, which
+         would suppress this bundled envector_* default and fall back to the built-in
+         security/ops/app policy — rejecting the chart-created envector_admin token.
+         Treat whitespace-only as unset so it falls through to the bundled default. */}}
+  {{- if (.Values.endpoint.auth.capabilityPolicyJson | default "" | toString | trim) }}
+  {{- include "envector-chart.validateCapabilityPolicy" .Values.endpoint.auth.capabilityPolicyJson }}
+  {{- /* The bootstrap Job grants the chart-created admin exactly
+         bundledKeycloak.initialAdminRole (default envector_admin). A custom policy
+         that omits that role would leave the one-click admin locked out (its token
+         role is never mapped -> every call rejected as invalid role), so require
+         the supplied policy to grant it. */}}
+  {{- include "envector-chart.validateBundledAdminRole" (dict "policy" .Values.endpoint.auth.capabilityPolicyJson "role" (.Values.bundledKeycloak.initialAdminRole | default "envector_admin")) }}
+  ENVECTOR_AUTH_CAPABILITY_POLICY_JSON: {{ .Values.endpoint.auth.capabilityPolicyJson | quote }}
+  {{- else }}
+  {{- /* No operator policy: the injected default below maps ONLY the three
+         built-in roles. Fail closed on a custom initialAdminRole here — it would
+         carry no capability in the default and lock the chart-created admin out.
+         (A custom role is only allowed WITH a matching capabilityPolicyJson, which
+         is the branch above, validated by validateBundledAdminRole.) */}}
+  {{- include "envector-chart.validateBundledDefaultRole" (dict "role" (.Values.bundledKeycloak.initialAdminRole | default "envector_admin")) }}
+  ENVECTOR_AUTH_CAPABILITY_POLICY_JSON: {{ `{"role_capabilities":{"envector_admin":["read","write","owner_bypass"],"envector_writer":["read","write"],"envector_reader":["read"]}}` | quote }}
+  {{- end }}
+  {{- /* Normalize the toggle: Marketplace passes booleans as STRINGS, so a plain
+         {{ if .Values.endpoint.auth.enabled }} would treat the string "false" as
+         truthy and keep requiring tokens after the operator disabled auth. Gate on
+         (eq (toString ...) "true"), same as the other Marketplace booleans. */}}
+  {{- else if eq (toString .Values.endpoint.auth.enabled) "true" }}
+  {{- /* SECURITY (fail closed): auth.enabled=true but neither an OIDC issuer nor a
+         JWKS URL is set (bundledKeycloak, which would auto-wire both, is off in
+         this branch). The endpoint constructs NO verifier for that combination and
+         treats it as auth DISABLED — so the UI reports authentication as ON while
+         every request is accepted without a token. Require at least one verifier
+         source. */}}
+  {{- if not (or (.Values.endpoint.auth.oidcIssuer | default "" | toString | trim) (.Values.endpoint.auth.jwksUrl | default "" | toString | trim)) }}
+  {{- fail "endpoint.auth.enabled=true but both endpoint.auth.oidcIssuer and endpoint.auth.jwksUrl are empty. With no issuer AND no JWKS the endpoint builds no token verifier and silently accepts every request WITHOUT a token (auth fails open). Set endpoint.auth.oidcIssuer and/or endpoint.auth.jwksUrl, or enable bundledKeycloak (which auto-wires them), or set endpoint.auth.enabled=false." }}
+  {{- end }}
+  {{- /* SECURITY (fail closed): auth.enabled=true but allowedAudiences is empty.
+         services/internal/auth/token.go only validates the `aud` claim when the
+         allowed-audience list is NON-empty; an empty list makes the endpoint SKIP
+         audience validation entirely, so ANY token the configured IdP signed with an
+         accepted role — including a token minted for a different client/service on the
+         same IdP — is accepted. Require at least one audience. Handle both value shapes:
+         a native Helm list, or the comma-separated string Marketplace passes via --set. */}}
+  {{- /* Compact BOTH value shapes to the same clean, non-blank audience list, then
+         gate the fail-closed guard (and the emitted env var below) on it. A native
+         list like [""] (or ["  "]) has length 1 and the comma-STRING "," / " , " is
+         non-empty after a whitespace-only trim, but BOTH join/normalize to an empty
+         env var -> ParseAllowedAudiences (services/internal/auth) splits on commas +
+         whitespace and normalizes to NO allowed audiences -> the endpoint SKIPS `aud`
+         validation and accepts tokens minted for other clients on the same IdP. So
+         split the string on commas, trim each token, drop blanks (mirroring the list
+         path) and decide $audEmpty on the compacted result. */}}
+  {{- $audRaw := .Values.endpoint.auth.allowedAudiences }}
+  {{- $audEmpty := false }}
+  {{- $audClean := list }}
+  {{- if kindIs "string" $audRaw }}
+  {{- range (splitList "," $audRaw) }}
+  {{- if trim . }}{{- $audClean = append $audClean (trim .) }}{{- end }}
+  {{- end }}
+  {{- else }}
+  {{- range ($audRaw | default (list)) }}
+  {{- if trim (toString .) }}{{- $audClean = append $audClean (toString .) }}{{- end }}
+  {{- end }}
+  {{- end }}
+  {{- if eq (len $audClean) 0 }}{{- $audEmpty = true }}{{- end }}
+  {{- if $audEmpty }}
+  {{- fail "endpoint.auth.enabled=true but endpoint.auth.allowedAudiences is empty. The endpoint only validates the token `aud` claim when at least one allowed audience is configured; with none it SKIPS audience validation, so any token signed by the configured IdP with an accepted role — including one issued for a different client on the same IdP — is accepted. Set endpoint.auth.allowedAudiences to the audience(s) your tokens carry (e.g. envector-api), or enable bundledKeycloak (which sets the audience automatically)." }}
+  {{- end }}
+  ENVECTOR_AUTH_ROLE_CLAIM: {{ .Values.endpoint.auth.roleClaim | default "roles" | quote }}
+  {{- /* External OIDC (NOT bundled Keycloak): DO NOT inject the envector_* default
+         policy here. When capabilityPolicyJson is empty the endpoint falls back to
+         its own built-in DefaultCapabilityPolicy (security/ops/app). A pre-existing
+         external-OIDC deployment that relied on that built-in default (empty
+         capabilityPolicyJson + tokens carrying security/ops/app) would break on
+         upgrade if we forced the envector_* mapping — its former default roles would
+         map to zero capabilities and every such token would be rejected. So the
+         envector_* default is scoped to the BUNDLED-Keycloak path only (above); on
+         the external path we render an empty env var and let the endpoint use its
+         built-in default. Operators using envector_* roles with external OIDC set
+         endpoint.auth.capabilityPolicyJson explicitly (the setup guide documents
+         the exact mapping). Trim before the truthiness check for the same reason as
+         the bundled path: a whitespace-only value is truthy to Helm but the endpoint
+         trims it to empty, so render an empty env var (built-in default) rather than
+         running validation on whitespace. */}}
+  {{- if (.Values.endpoint.auth.capabilityPolicyJson | default "" | toString | trim) }}
+  {{- include "envector-chart.validateCapabilityPolicy" .Values.endpoint.auth.capabilityPolicyJson }}
+  ENVECTOR_AUTH_CAPABILITY_POLICY_JSON: {{ .Values.endpoint.auth.capabilityPolicyJson | quote }}
+  {{- else }}
+  ENVECTOR_AUTH_CAPABILITY_POLICY_JSON: ""
+  {{- end }}
   ENVECTOR_AUTH_OIDC_ISSUER: {{ .Values.endpoint.auth.oidcIssuer | default "" | quote }}
-  ENVECTOR_AUTH_ALLOWED_AUDIENCES: {{ join "," (.Values.endpoint.auth.allowedAudiences | default (list)) | quote }}
+  {{- /* Emit the COMPACTED audiences ($audClean, built once above for BOTH the
+         native-list and comma-string shapes). Reusing the compacted list keeps the
+         env var free of blank/whitespace entries — a mixed list ["", "envector-api"]
+         or a comma-string " , envector-api" both render just "envector-api", never a
+         separator-only or leading-empty value that ParseAllowedAudiences would
+         normalize back to no audiences. */}}
+  ENVECTOR_AUTH_ALLOWED_AUDIENCES: {{ join "," $audClean | quote }}
   ENVECTOR_AUTH_JWKS_URL: {{ .Values.endpoint.auth.jwksUrl | default "" | quote }}
   {{- else }}
+  ENVECTOR_AUTH_ROLE_CLAIM: {{ .Values.endpoint.auth.roleClaim | default "roles" | quote }}
+  ENVECTOR_AUTH_CAPABILITY_POLICY_JSON: {{ .Values.endpoint.auth.capabilityPolicyJson | default "" | quote }}
   ENVECTOR_AUTH_OIDC_ISSUER: ""
   ENVECTOR_AUTH_ALLOWED_AUDIENCES: ""
   ENVECTOR_AUTH_JWKS_URL: ""
@@ -79,6 +255,11 @@ data:
   ENVECTOR_DB_SCHEMA: {{ .Values.externalServices.metadatadb.schema | default "public" | quote }}
   ENVECTOR_LOG_LEVEL: {{ .Values.backend.logLevel | default "INFO" | quote }}
   ENVECTOR_MAX_NUM_VECTORS_PER_SHARD: {{ .Values.backend.env.shardSize | default 4096 | quote }}
+  {{- /* No `default`: it would turn an explicit false into true. */}}
+  {{- if not (kindIs "bool" .Values.backend.env.centroidReorderEnabled) }}
+  {{- fail "backend.env.centroidReorderEnabled must be true or false" }}
+  {{- end }}
+  VCT_CENTROID_REORDER_ENABLED: {{ .Values.backend.env.centroidReorderEnabled | quote }}
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -88,6 +269,7 @@ metadata:
     app: {{ include "envector-chart.fullname" . }}
     component: {{ include "envector-chart.orchestratorName" . }}
 data:
+  ENVECTOR_DB_SCHEMA: {{ .Values.externalServices.metadatadb.schema | default "public" | quote }}
   ENVECTOR_LOG_LEVEL: {{ .Values.orchestrator.logLevel | default "INFO" | quote }}
 ---
 apiVersion: v1
@@ -126,13 +308,9 @@ metadata:
     app: {{ include "envector-chart.fullname" . }}
     component: otel
 data:
-  OTEL_TRACES_ENABLED: {{ .Values.observability.tracing.enabled | default false | quote }}
-  {{- if .Values.observability.tracing.enabled }}
-  {{- $endpoint := required "observability.tracing.endpoint must be set when tracing is enabled" .Values.observability.tracing.endpoint }}
-  OTEL_EXPORTER_OTLP_ENDPOINT: {{ $endpoint | quote }}
-  OTEL_EXPORTER_OTLP_PROTOCOL: {{ .Values.observability.tracing.protocol | default "grpc" | quote }}
-  {{- if .Values.observability.tracing.insecure }}
-  OTEL_EXPORTER_OTLP_INSECURE: "true"
-  {{- end }}
-  {{- end }}
+  OTEL_TRACES_EXPORTER: "otlp"
+  OTEL_METRICS_EXPORTER: "otlp"
+  OTEL_EXPORTER_OTLP_ENDPOINT: {{ required "observability.endpoint must be set when observability is enabled" .Values.observability.endpoint | quote }}
+  OTEL_EXPORTER_OTLP_PROTOCOL: {{ .Values.observability.protocol | quote }}
+  OTEL_METRIC_EXPORT_INTERVAL: "15000"
 {{- end }}

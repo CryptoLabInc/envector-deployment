@@ -2,7 +2,7 @@ suite: compute ha routing and readiness
 set:
   compute.license.createSecret: false
 tests:
-  - it: uses pod-level readiness and election envs for compute k8s lease ha
+  - it: uses /health/ready and election envs for compute k8s lease ha
     template: templates/compute-deployment.yaml
     documentIndex: 1
     set:
@@ -17,7 +17,7 @@ tests:
           value: k8s-lease
       - equal:
           path: spec.template.spec.containers[0].readinessProbe.httpGet.path
-          value: /health/pod-ready
+          value: /health/ready
       - equal:
           path: spec.template.spec.terminationGracePeriodSeconds
           value: 120

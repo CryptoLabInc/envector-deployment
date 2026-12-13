@@ -1,0 +1,348 @@
+# envector-chart/templates/gateway.yaml
+#
+# Expose the endpoint gRPC service over
+# public HTTPS via a GKE Gateway, so a Marketplace customer gets a TLS API by
+# toggling one option instead of wiring their own load balancer.
+#
+# Data path:  client --(gRPC over TLS :443)--> GKE Gateway (terminates TLS)
+#             --(HTTP/2 cleartext / h2c)--> endpoint Service :50050
+#
+# The endpoint Service carries appProtocol "kubernetes.io/h2c" (see service.yaml)
+# so the LB->pod hop is plaintext HTTP/2 and the endpoint pod needs no TLS.
+#
+# TLS cert options (publicTls.certManager / publicTls.tlsSecretName):
+#   - cert-manager + ACME (in-cluster, NO GCP IAM) -> the only fully one-click
+#     path for a K8s Marketplace deployer. Requires cert-manager in the cluster.
+#   - BYO Secret (operator/CI provides a kubernetes.io/tls Secret).
+# Google-managed certs (Certificate Manager) and reserved static IPs are GCP
+# resources needing IAM the deployer may lack -> NOT wired here; see runbook.
+#
+# EVERYTHING below is gated on publicTls.enabled (default false).
+{{- /* Marketplace passes schema booleans to Helm as STRINGS, so a schema
+       default of false arrives as the string "false" (truthy under a plain
+       {{ if }}). Gate on (eq (toString ...) "true") — same pattern as
+       embedded-postgres.yaml / embedded-minio.yaml — so an explicit
+       publicTls.enabled=false (string) renders nothing. */}}
+{{- if eq (toString .Values.publicTls.enabled) "true" }}
+{{- $fullname := include "envector-chart.fullname" . }}
+{{- $endpoint := printf "%s-%s" $fullname (include "envector-chart.endpointName" .) }}
+{{- /* Effective public host. publicTls.host is used verbatim when set; when empty
+       it is the host already on the live Gateway when that is an sslip.io name,
+       else the "pending.sslip.invalid" sentinel (see publicTlsEffectiveHost), so
+       the Gateway still renders and receives an LB IP. On a first auto-derive
+       install the reconcile Job (sslip-reconcile-job.yaml) then realigns the live
+       objects to the real <ip>.sslip.io; on the manual two-step (autoSslipHost=false) the
+       operator reads the IP and re-runs with publicTls.host=<ip>.sslip.io. Because
+       this whole file is gated on publicTls.enabled, the sentinel guarantees $host
+       is always non-empty here (no host-resolution failure is possible). */}}
+{{- $host := include "envector-chart.publicTlsEffectiveHost" . }}
+{{- $tlsSecret := .Values.publicTls.tlsSecretName | default (printf "%s-public-tls" $fullname) }}
+{{- /* SECURITY: publicTls exposes the endpoint gRPC API to the Internet. Refuse
+       to render an UNAUTHENTICATED public Gateway. When neither authentication
+       path is on (bundledKeycloak provides an IdP + auto-wires the endpoint;
+       endpoint.auth.enabled turns on external-OIDC verification), every endpoint
+       RPC would be reachable without a token. Both toggles arrive as STRINGS via
+       Marketplace --set, so compare on toString. */}}
+{{- $bundledOn := eq (toString .Values.bundledKeycloak.enabled) "true" }}
+{{- $endpointAuthOn := eq (toString .Values.endpoint.auth.enabled) "true" }}
+{{- if not (or $bundledOn $endpointAuthOn) }}
+{{- fail "publicTls.enabled=true exposes the endpoint gRPC API on the public Internet, but no authentication is configured. Enable an auth path before exposing it publicly: set bundledKeycloak.enabled=true (chart deploys + wires Keycloak) OR endpoint.auth.enabled=true with an OIDC issuer/JWKS. Refusing to render an unauthenticated public Gateway." }}
+{{- end }}
+{{- /* SECURITY: auth setup guide section B (Google ID tokens) leaves "who may reach
+       the endpoint" to IAP, and this Gateway configures no IAP. With defaultRole set,
+       a role-less Google ID token (valid signature, issuer, audience) would get that
+       role from anyone on the Internet. Compare on the normalized issuer. */}}
+{{- $issuer := .Values.endpoint.auth.oidcIssuer | default "" | toString | trim | lower | trimSuffix "/" | trimPrefix "https://" }}
+{{- if and $endpointAuthOn (eq $issuer "accounts.google.com") (.Values.endpoint.auth.defaultRole | default "" | toString | trim) }}
+{{- fail "publicTls.enabled=true with endpoint.auth.oidcIssuer=https://accounts.google.com and endpoint.auth.defaultRole set would give defaultRole to any Google ID token from the Internet: this chart's public Gateway does not configure IAP, which the Google ID token setup (auth setup guide section B) relies on to restrict callers. Use a customer IdP issuer or bundledKeycloak, or clear endpoint.auth.defaultRole." }}
+{{- end }}
+{{- /* The auto-derive path (empty publicTls.host + autoSslipHost=auto|true) does not
+       know the final <ip>.sslip.io host until the Gateway LB IP is assigned, so a BYO
+       TLS Secret cannot be minted in advance to match it — only cert-manager can issue
+       a cert for the derived host in-cluster after the fact. Refuse to render the
+       one-click auto flow without cert-manager rather than emit a Gateway that can
+       never obtain a matching cert. Toggles arrive as STRINGS via Marketplace --set. */}}
+{{- $autoDerive := eq (include "envector-chart.publicTlsAutoSslip" .) "true" }}
+{{- $certManagerOn := eq (toString .Values.publicTls.certManager.enabled) "true" }}
+{{- if and $autoDerive (not $certManagerOn) }}
+{{- fail "publicTls auto-derive (empty publicTls.host with autoSslipHost=auto|true) requires publicTls.certManager.enabled=true. The sslip.io host is not known until the Gateway load balancer IP is assigned, so a pre-provisioned TLS Secret cannot match it — cert-manager must issue the certificate in-cluster for the derived <ip>.sslip.io host. Either enable cert-manager (publicTls.certManager.enabled=true with certManager.issuerRef.name), OR set publicTls.host to a domain you control and provide a matching publicTls.tlsSecretName, OR use the manual two-step (publicTls.autoSslipHost=false, then re-run with publicTls.host=<ip>.sslip.io and a matching cert)." }}
+{{- end }}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: {{ $fullname }}-public
+  labels:
+    app: {{ $fullname }}
+    component: public-gateway
+  {{- with .Values.publicTls.gateway.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  gatewayClassName: {{ .Values.publicTls.gateway.className | default "gke-l7-global-external-managed" }}
+  {{- with .Values.publicTls.gateway.addressName }}
+  {{- /* Optional pre-reserved static global IP (gcloud compute addresses create
+         --global). Omit to let the Gateway allocate an ephemeral IP. Reserving
+         first lets a sslip.io host be computed before cert issuance. */}}
+  addresses:
+    - type: NamedAddress
+      value: {{ . | quote }}
+  {{- end }}
+  listeners:
+    - name: https
+      protocol: HTTPS
+      port: 443
+      hostname: {{ $host | quote }}
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: {{ $tlsSecret }}
+      allowedRoutes:
+        namespaces:
+          from: Same
+    {{- if eq (toString .Values.publicTls.certManager.enabled) "true" }}
+    - name: http
+      protocol: HTTP
+      port: 80
+      {{- /* cert-manager's ACME HTTP-01 solver attaches a temporary HTTPRoute to
+             this port-80 listener to answer the challenge, then removes it. The
+             listener is only needed while cert-manager issues/renews the cert. */}}
+      allowedRoutes:
+        namespaces:
+          from: Same
+    {{- end }}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ $endpoint }}-public
+  labels:
+    app: {{ $fullname }}
+spec:
+  parentRefs:
+    {{- /* Bind to the HTTPS :443 listener ONLY. Without sectionName, when the
+           port-80 HTTP listener exists (certManager.enabled) this route would
+           also attach to it, serving gRPC + Bearer tokens over plaintext :80. */}}
+    - name: {{ $fullname }}-public
+      sectionName: https
+  hostnames:
+    - {{ $host | quote }}
+  rules:
+    - backendRefs:
+        - name: {{ $endpoint }}
+          port: {{ .Values.endpoint.service.port | default 50050 }}
+{{- if eq (toString .Values.bundledKeycloak.enabled) "true" }}
+---
+{{- /* Bundled Keycloak public route. When BOTH publicTls and bundledKeycloak are
+       on, external gRPC clients need to reach Keycloak (to obtain tokens) on the
+       SAME public host the endpoint uses, so the token `iss`
+       (https://<host>/realms/<realm>) matches what the endpoint validates and
+       cert-manager only has to issue one cert. Only the paths the OIDC/token flow
+       needs are routed here (/realms/<realm>, /resources, /js); everything else
+       falls through to the gRPC endpoint route above (catch-all, no path match).
+       Gateway API prefers the more specific (path-prefixed) match, so these paths
+       win over the catch-all.
+
+       SECURITY: the route is scoped to the CONFIGURED APPLICATION REALM
+       (/realms/<realm>), NOT the bare /realms prefix. A bare /realms prefix would
+       publish EVERY realm on this Internet-facing Gateway — including
+       /realms/master, the bootstrap superuser's token endpoint — inviting public
+       password-grant attempts against the master admin. External enVector clients
+       only ever need the application realm to obtain tokens, so master (and any
+       other realm) stays unreachable from the public Gateway.
+
+       SECURITY: the Keycloak ADMIN CONSOLE + admin REST API (/admin) is
+       DELIBERATELY NOT routed on this public Internet-facing Gateway (Red Hat
+       hardening guidance: do not expose Keycloak admin endpoints externally).
+       Operators administer the realm via the internal ClusterIP Service / a
+       `kubectl port-forward` using the master-realm credential — see
+       docs/runbooks/marketplace/gcp-auth-setup-guide.md §C.4. If public admin
+       access is genuinely required, front it with your own authenticated,
+       IP-restricted ingress; do NOT add /admin here.
+
+       The Keycloak HTTP/1.1 backend and the endpoint h2c gRPC backend share one
+       HTTPS listener and host; this was validated on a real GKE Gateway (see
+       docs/runbooks/marketplace/gcp-public-tls-validation.md). */}}
+{{- $kcName := printf "%s-keycloak" $fullname }}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ $kcName }}-public
+  labels:
+    app: {{ $fullname }}
+    component: keycloak
+spec:
+  parentRefs:
+    - name: {{ $fullname }}-public
+      sectionName: https
+  hostnames:
+    - {{ $host | quote }}
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /realms/{{ .Values.bundledKeycloak.realm }}
+        - path:
+            type: PathPrefix
+            value: /resources
+        - path:
+            type: PathPrefix
+            value: /js
+      backendRefs:
+        - name: {{ $kcName }}
+          port: {{ .Values.bundledKeycloak.service.port | default 8080 }}
+---
+{{- /* Keycloak backend health check. Without this, GKE health-checks the Keycloak
+       backend with its default HTTP probe against the serving port (8080) and `/`,
+       which Keycloak 26 REDIRECTS (302) rather than returning 200 — so the backend
+       is marked UNHEALTHY and external clients cannot reach /realms/... to obtain
+       tokens. Default: HTTP check against Keycloak's dedicated management readiness
+       endpoint (port 9000 /health/ready, enabled via KC_HEALTH_ENABLED and matching
+       the pod's readinessProbe). Set bundledKeycloak.healthCheck.type=TCP to fall
+       back to a plain TCP check on the HTTP port when the management port is not
+       reachable by the health checker. */}}
+{{- $kcHcType := .Values.bundledKeycloak.healthCheck.type | default "HTTP" }}
+{{- $kcMgmtPort := 9000 }}
+{{- /* Keycloak's fixed HTTP container serving port. A GKE HealthCheckPolicy
+       probes the Pod IP directly, so a TCP fallback must target the containerPort
+       the pod actually exposes (fixed 8080), NOT the configurable Service port
+       (keycloak.yaml maps any Service port to targetPort 8080 anyway). */}}
+{{- $kcContainerPort := 8080 }}
+{{- $kcHcPort := .Values.bundledKeycloak.healthCheck.port | default $kcMgmtPort }}
+apiVersion: networking.gke.io/v1
+kind: HealthCheckPolicy
+metadata:
+  name: {{ $kcName }}-public-hc
+  labels:
+    app: {{ $fullname }}
+    component: keycloak
+spec:
+  default:
+    config:
+      type: {{ $kcHcType }}
+      {{- if eq $kcHcType "HTTP" }}
+      httpHealthCheck:
+        port: {{ $kcHcPort }}
+        requestPath: {{ .Values.bundledKeycloak.healthCheck.path | default "/health/ready" | quote }}
+      {{- else }}
+      {{- /* TCP fallback exists for when the management port (9000) is NOT
+             reachable by the GKE checker. healthCheck.port defaults to 9000 in
+             values.yaml (for the HTTP branch), so treat that inherited management
+             default as "no TCP override" and probe the Keycloak container serving
+             port (8080). HealthCheckPolicy probes the Pod IP directly, so the probe
+             port must be a containerPort the pod exposes, not the (remappable)
+             Service port. An EXPLICIT healthCheck.port != 9000 is honored verbatim. */}}
+      tcpHealthCheck:
+        port: {{ if eq ($kcHcPort | int) ($kcMgmtPort | int) }}{{ $kcContainerPort }}{{ else }}{{ $kcHcPort }}{{ end }}
+      {{- end }}
+  targetRef:
+    group: ""
+    kind: Service
+    name: {{ $kcName }}
+{{- end }}
+---
+{{- /* GKE Gateway health-checks the backend on its serving port by default; the
+       endpoint serving port is gRPC (:50050) and will not answer an HTTP probe,
+       so without this the backend is marked UNHEALTHY -> 502. Point the health
+       check at the endpoint http-health port instead. */}}
+apiVersion: networking.gke.io/v1
+kind: HealthCheckPolicy
+metadata:
+  name: {{ $endpoint }}-public-hc
+  labels:
+    app: {{ $fullname }}
+spec:
+  default:
+    config:
+      type: {{ .Values.publicTls.healthCheck.type | default "TCP" }}
+      {{- if eq (.Values.publicTls.healthCheck.type | default "TCP") "HTTP" }}
+      httpHealthCheck:
+        port: {{ .Values.endpoint.health.port | default 8080 }}
+        {{- /* Default the HTTP probe to /health/ready: the endpoint's HTTP health
+               server (services/cmd/endpoint/health.go) serves /health/live and
+               /health/ready but has NO handler for "/", so a "/" probe 404s and
+               GKE marks the backend UNHEALTHY -> 502. /health/ready also reflects
+               backend connectivity, so the LB stops routing to an endpoint that
+               cannot reach its backend. Override with publicTls.healthCheck.path
+               (e.g. /health/live for pure liveness) if you don't want backend coupling. */}}
+        requestPath: {{ .Values.publicTls.healthCheck.path | default "/health/ready" | quote }}
+      {{- else }}
+      tcpHealthCheck:
+        port: {{ .Values.endpoint.health.port | default 8080 }}
+      {{- end }}
+  targetRef:
+    group: ""
+    kind: Service
+    name: {{ $endpoint }}
+{{- /* Resolve the backend timeout WITHOUT `| default`, because Sprig's `default`
+       treats an explicit 0 as empty and would silently substitute 3900 — but 0 is
+       the documented "skip the policy" sentinel. Fall back to 3900 only when the
+       key is genuinely absent. */}}
+{{- $backendTimeout := 3900 }}
+{{- if hasKey .Values.publicTls "backendTimeoutSec" }}
+{{- $backendTimeout = int .Values.publicTls.backendTimeoutSec }}
+{{- end }}
+{{- if gt $backendTimeout 0 }}
+---
+{{- /* Raise the Google Cloud LB backend-service request timeout for the endpoint.
+       Under the GKE managed Gateway class the route otherwise uses the backend
+       service's DEFAULT 30s timeout (no HTTPRoute timeout or backend policy is
+       set), so long-running endpoint gRPC calls are cut off after ~30s — e.g.
+       LoadIndex defaults to 60 min and CommitImport to 30 min. A GCPBackendPolicy
+       with timeoutSec targeting the endpoint Service lifts that ceiling. */}}
+apiVersion: networking.gke.io/v1
+kind: GCPBackendPolicy
+metadata:
+  name: {{ $endpoint }}-public-timeout
+  labels:
+    app: {{ $fullname }}
+spec:
+  default:
+    timeoutSec: {{ $backendTimeout }}
+  targetRef:
+    group: ""
+    kind: Service
+    name: {{ $endpoint }}
+{{- end }}
+{{- if eq (toString .Values.publicTls.certManager.enabled) "true" }}
+---
+{{- /* In-cluster automated cert (no GCP IAM). Requires cert-manager CRDs +
+       controller. With an ACME HTTP-01 issuer and a sslip.io host, issuance
+       succeeds once the Gateway IP is live and the host resolves to it.
+
+       IMPORTANT (empirically confirmed on a real GKE cluster): a plain ACME
+       ClusterIssuer + this Certificate is NOT sufficient. cert-manager only
+       attaches its HTTP-01 solver HTTPRoute to THIS Gateway if the issuer's
+       http01 solver is configured with
+         solvers[].http01.gatewayHTTPRoute.parentRefs
+       naming this Gateway ({{ $fullname }}-public). The chart only exposes the
+       issuer *name*, so the operator MUST configure that solver on their
+       ClusterIssuer. See the ClusterIssuer example in
+       docs/runbooks/marketplace/gcp-public-tls-validation.md. */}}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $tlsSecret }}
+  labels:
+    app: {{ $fullname }}
+  annotations:
+    {{- /* Break the GKE Gateway/ACME deadlock: the HTTPS listener won't program
+           until its TLS Secret exists, but with an ACME issuer that Secret only
+           appears after the cert is issued via the port-80 challenge -- which in
+           turn needs the Gateway programmed. This makes cert-manager immediately
+           seed the Secret with a temporary self-signed cert so the Gateway
+           programs, then swap in the real cert once issued. Confirmed required on
+           a real GKE global external Gateway (GWCER102: Secret not found). */}}
+    cert-manager.io/issue-temporary-certificate: "true"
+spec:
+  secretName: {{ $tlsSecret }}
+  dnsNames:
+    - {{ $host | quote }}
+  issuerRef:
+    name: {{ required "publicTls.certManager.issuerRef.name is required when certManager.enabled=true" .Values.publicTls.certManager.issuerRef.name }}
+    kind: {{ .Values.publicTls.certManager.issuerRef.kind | default "ClusterIssuer" }}
+    group: cert-manager.io
+{{- end }}
+{{- end }}

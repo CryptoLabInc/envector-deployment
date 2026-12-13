@@ -1,0 +1,24 @@
+# docker-compose.auth.yml -- token auth on envector-endpoint against the Keycloak project keycloak_stack.sh starts.
+# Keycloak runs in another project, so the keys come through the host; the issuer stays the URL clients use.
+services:
+  envector-endpoint:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      metadatadb:
+        condition: service_healthy
+    environment:
+      ENVECTOR_AUTH_OIDC_ISSUER: "${KEYCLOAK_HOSTNAME:-http://localhost:${KEYCLOAK_HOST_PORT:-8082}}/realms/${KEYCLOAK_REALM:-envector}"
+      ENVECTOR_AUTH_ALLOWED_AUDIENCES: "${KEYCLOAK_TEST_ALLOWED_AUDIENCES:-envector-cli,envector-api}"
+      ENVECTOR_AUTH_ROLE_CLAIM: "${KEYCLOAK_TEST_ROLE_CLAIM:-roles}"
+      ENVECTOR_AUTH_PRINCIPAL_CLAIM: "${KEYCLOAK_TEST_PRINCIPAL_CLAIM:-principal_id}"
+      ENVECTOR_AUTH_JWKS_URL: "${KEYCLOAK_TEST_JWKS_URL:-http://host.docker.internal:${KEYCLOAK_HOST_PORT:-8082}/realms/${KEYCLOAK_REALM:-envector}/protocol/openid-connect/certs}"
+      ENVECTOR_AUTH_CAPABILITY_POLICY_JSON: "${KEYCLOAK_TEST_AUTH_CAPABILITY_POLICY_JSON:-}"
+      ENVECTOR_DB_URL: "postgresql://${ENVECTOR_DB_USER:-postgres}:${ENVECTOR_DB_PASSWORD:-.}@metadatadb:${ENVECTOR_DB_PORT:-5432}/${ENVECTOR_DB_NAME:-mydatabase}?sslmode=${ENVECTOR_DB_SSL:-disable}"
+      ENVECTOR_DB_SCHEMA: "${ENVECTOR_DB_SCHEMA:-public}"
+      ENVECTOR_ORCHESTRATOR_DB_URL: "postgresql://${ENVECTOR_DB_USER:-postgres}:${ENVECTOR_DB_PASSWORD:-.}@metadatadb:${ENVECTOR_DB_PORT:-5432}/${ENVECTOR_DB_NAME:-mydatabase}?sslmode=${ENVECTOR_DB_SSL:-disable}"
+
+  # With --keycloak (and --audit) the metadata database lives in a host bind mount, which `down -v` leaves.
+  metadatadb:
+    volumes:
+      - ${DOCKER_VOLUME_DIRECTORY:-./volumes}/pgdata:/var/lib/postgresql/data

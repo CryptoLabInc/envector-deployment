@@ -5,8 +5,9 @@ services:
     cpuset: "${ENVECTOR_ENDPOINT_CPUSET:-}"
     pull_policy: "${PULL_POLICY:-always}"
     ports:
-      - ${ENVECTOR_ENDPOINT_HOST_PORT:-50050}:${ENVECTOR_ENDPOINT_PORT:-50050}
-      - ${ENVECTOR_HTTP_HEALTH_HOST_PORT:-18080}:${ENVECTOR_HTTP_HEALTH_PORT:-8080}
+      # Loopback by default: containers of other compose projects (the KMS) cannot reach these through the host.
+      - ${ENVECTOR_PUBLISH_ADDRESS:-127.0.0.1}:${ENVECTOR_ENDPOINT_HOST_PORT:-50050}:${ENVECTOR_ENDPOINT_PORT:-50050}
+      - ${ENVECTOR_PUBLISH_ADDRESS:-127.0.0.1}:${ENVECTOR_HTTP_HEALTH_HOST_PORT:-18080}:${ENVECTOR_HTTP_HEALTH_PORT:-8080}
     environment:
       ENVECTOR_BACKEND_ADDRESS: "envector-backend:${ENVECTOR_BACKEND_PORT:-50051}"
       ENVECTOR_ORCHESTRATOR_ADDRESS: "envector-orchestrator:${ENVECTOR_ORCHESTRATOR_PORT:-25121}"
@@ -15,20 +16,31 @@ services:
       ENVECTOR_ENDPOINT_HOST_PORT: "${ENVECTOR_ENDPOINT_HOST_PORT:-50050}"
       ENVECTOR_LOG_LEVEL: "${ENVECTOR_LOG_LEVEL:-INFO}"
       ENVECTOR_ADMIN_API_ENABLED: "${ENVECTOR_ADMIN_API_ENABLED:-true}"
+      ENVECTOR_GRPC_REFLECTION_ENABLED: "${ENVECTOR_GRPC_REFLECTION_ENABLED:-false}"
+      ENVECTOR_BACKUP_API_ENABLED: "${ENVECTOR_BACKUP_API_ENABLED:-true}"
       # Auth
       ENVECTOR_AUTH_OIDC_ISSUER: "${ENVECTOR_AUTH_OIDC_ISSUER:-}"
       ENVECTOR_AUTH_ALLOWED_AUDIENCES: "${ENVECTOR_AUTH_ALLOWED_AUDIENCES:-}"
-      ENVECTOR_AUTH_ROLE_CLAIM: "${ENVECTOR_AUTH_ROLE_CLAIM:-envector_roles}"
+      ENVECTOR_AUTH_ROLE_CLAIM: "${ENVECTOR_AUTH_ROLE_CLAIM:-roles}"
       ENVECTOR_AUTH_PRINCIPAL_CLAIM: "${ENVECTOR_AUTH_PRINCIPAL_CLAIM:-principal_id}"
       ENVECTOR_AUTH_JWKS_URL: "${ENVECTOR_AUTH_JWKS_URL:-}"
       ENVECTOR_AUTH_CAPABILITY_POLICY_JSON: "${ENVECTOR_AUTH_CAPABILITY_POLICY_JSON:-}"
+      ENVECTOR_AUTH_DEFAULT_ROLE: "${ENVECTOR_AUTH_DEFAULT_ROLE:-}"
       ENVECTOR_JWT_LEEWAY_SECONDS: "${ENVECTOR_JWT_LEEWAY_SECONDS:-0}"
     # Optional: persist audit logs to the host for local development.
     # volumes:
     #   - "./audit:${AUDIT_LOG_DIR:-/var/log/envector/audit}"
     depends_on:
-      - "envector-backend"
+      envector-backend:
+        condition: service_healthy
+        required: false
     restart: on-failure:10
+    healthcheck:
+      test: ["CMD", "/envector-endpoint", "healthcheck"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
 
   envector-shaper:
     image: "${ENVECTOR_SHAPER_IMAGE_NAME:-envector-shaper}:${ENVECTOR_SHAPER_TAG:-latest}"
@@ -48,6 +60,8 @@ services:
       ENVECTOR_STORAGE_SECURE: "${ENVECTOR_STORAGE_SECURE:-false}"
       ENVECTOR_STORAGE_REGION: "${ENVECTOR_STORAGE_REGION:-us-east-1}"
       ENVECTOR_STORAGE_BUCKET_NAME: "${ENVECTOR_STORAGE_BUCKET_NAME:-envector}"
+      AWS_REQUEST_CHECKSUM_CALCULATION: "${AWS_REQUEST_CHECKSUM_CALCULATION:-}"
+      AWS_RESPONSE_CHECKSUM_VALIDATION: "${AWS_RESPONSE_CHECKSUM_VALIDATION:-}"
       # Limit glibc malloc arenas to prevent memory retention (default: 8 * num_cpus)
       MALLOC_ARENA_MAX: "2"
       # Development settings
@@ -60,6 +74,30 @@ services:
     volumes:
       - ${START_ENVECTOR_COMPOSE_DIR:-.}/token.jwt:/envector/license/token.jwt
     restart: on-failure:10
+    healthcheck:
+      test: ["CMD", "/app/envector-shaper", "healthcheck"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  # One-shot: applies the schema migrations before the backend and orchestrator
+  # start. A production deployment applies them beforehand with a migration Job
+  # or a DBA, and this step then finds the schema up to date. The migrate command
+  # retries the connection, so it also waits for an external database, which
+  # docker-compose.infra.yml's metadatadb wait does not cover. No restart: a
+  # failure after that is deterministic, and a restart would leave the services
+  # waiting.
+  metadatadb-migrate:
+    image: "${ENVECTOR_BACKEND_IMAGE_NAME:-envector-backend}:${ENVECTOR_BACKEND_TAG:-latest}"
+    pull_policy: "${PULL_POLICY:-always}"
+    command: ["/envector-backend", "migrate"]
+    environment:
+      ENVECTOR_LOG_LEVEL: "${ENVECTOR_LOG_LEVEL:-INFO}"
+      ENVECTOR_DB_URL: "${ENVECTOR_DB_URL:-postgresql://${ENVECTOR_DB_USER:-postgres}:${ENVECTOR_DB_PASSWORD:-.}@${ENVECTOR_DB_ADDRESS:-${ENVECTOR_DB_HOST:-metadatadb}:${ENVECTOR_DB_PORT:-5432}}/${ENVECTOR_DB_NAME:-mydatabase}?sslmode=${ENVECTOR_DB_SSL:-disable}}"
+      ENVECTOR_DB_SCHEMA: "${ENVECTOR_DB_SCHEMA:-public}"
+      OTEL_SERVICE_NAME: "metadatadb-migrate"
+    restart: "no"
 
   envector-backend:
     image: "${ENVECTOR_BACKEND_IMAGE_NAME:-envector-backend}:${ENVECTOR_BACKEND_TAG:-latest}"
@@ -85,20 +123,36 @@ services:
       ENVECTOR_STORAGE_BUCKET_NAME: "${ENVECTOR_STORAGE_BUCKET_NAME:-envector}"
       ENVECTOR_STORAGE_CREATE_BUCKET: "${ENVECTOR_STORAGE_CREATE_BUCKET:-true}"
       ENVECTOR_STORAGE_HAS_HEALTHCHECK_ENDPOINT: "${ENVECTOR_STORAGE_HAS_HEALTHCHECK_ENDPOINT:-true}"
+      AWS_REQUEST_CHECKSUM_CALCULATION: "${AWS_REQUEST_CHECKSUM_CALCULATION:-}"
+      AWS_RESPONSE_CHECKSUM_VALIDATION: "${AWS_RESPONSE_CHECKSUM_VALIDATION:-}"
       # Development settings
       ENVECTOR_MAX_NUM_VECTORS_PER_SHARD: "${ENVECTOR_MAX_NUM_VECTORS_PER_SHARD:-4096}"
       CTXTMAP_READ_BATCH_SIZE: "${CTXTMAP_READ_BATCH_SIZE:-4096}"
       CTXTMAP_WRITE_BATCH_SIZE: "${CTXTMAP_WRITE_BATCH_SIZE:-4096}"
       ENVECTOR_CLEANUP_GRACE_PERIOD: "${ENVECTOR_CLEANUP_GRACE_PERIOD:-5m}"
       VCT_CAPACITY: "${VCT_CAPACITY:-4096}"
-      ENVECTOR_BASELINE_INSERTABLE_SHARDS: "${ENVECTOR_BASELINE_INSERTABLE_SHARDS:-8}"
-      # Cap concurrent shard loads issued by LoadIndex to bound compute peak
-      ENVECTOR_LOAD_INDEX_SHARD_CONCURRENCY: "${ENVECTOR_LOAD_INDEX_SHARD_CONCURRENCY:-32}"
+      VCT_CENTROID_REORDER_ENABLED: "${VCT_CENTROID_REORDER_ENABLED:-true}"
+      # Count cap on shards one LoadIndex loads at once; the backend memory budget bounds them separately
+      ENVECTOR_LOAD_INDEX_SHARD_CONCURRENCY: "${ENVECTOR_LOAD_INDEX_SHARD_CONCURRENCY:-8}"
       # Single-insert accumulator rotation threshold
       ENVECTOR_SINGLE_INSERT_MERGE_THRESHOLD: "${ENVECTOR_SINGLE_INSERT_MERGE_THRESHOLD:-1024}"
     restart: on-failure:10
+    healthcheck:
+      # Leader-only init and VCT restore keep the backend unready longest; start_period only masks failures.
+      test: ["CMD", "/envector-backend", "healthcheck"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 120s
     depends_on:
-      - envector-shaper
+      metadatadb-migrate:
+        condition: service_completed_successfully
+      envector-shaper:
+        condition: service_healthy
+        required: false
+      envector-orchestrator:
+        condition: service_healthy
+        required: false
 
   envector-orchestrator:
     image: "${ENVECTOR_ORCHESTRATOR_IMAGE_NAME:-envector-orchestrator}:${ENVECTOR_ORCHESTRATOR_TAG:-latest}"
@@ -109,6 +163,7 @@ services:
       ENVECTOR_LOG_LEVEL: "${ENVECTOR_LOG_LEVEL:-INFO}"
       # Orchestrator DB
       ENVECTOR_DB_URL: "${ENVECTOR_DB_URL:-postgresql://${ENVECTOR_DB_USER:-postgres}:${ENVECTOR_DB_PASSWORD:-.}@${ENVECTOR_DB_ADDRESS:-${ENVECTOR_DB_HOST:-metadatadb}:${ENVECTOR_DB_PORT:-5432}}/${ENVECTOR_DB_NAME:-mydatabase}?sslmode=${ENVECTOR_DB_SSL:-disable}}"
+      ENVECTOR_DB_SCHEMA: "${ENVECTOR_DB_SCHEMA:-public}"
       # Orchestrator Storage
       ENVECTOR_STORAGE_PROVIDER: "${ENVECTOR_STORAGE_PROVIDER:-s3}"
       ENVECTOR_STORAGE_ADDRESS: "${ENVECTOR_STORAGE_ADDRESS:-storage:${ENVECTOR_STORAGE_PORT:-59000}}"
@@ -118,7 +173,18 @@ services:
       ENVECTOR_STORAGE_REGION: "${ENVECTOR_STORAGE_REGION:-us-east-1}"
       ENVECTOR_STORAGE_HAS_HEALTHCHECK_ENDPOINT: "${ENVECTOR_STORAGE_HAS_HEALTHCHECK_ENDPOINT:-true}"
       ENVECTOR_STORAGE_BUCKET_NAME: "${ENVECTOR_STORAGE_BUCKET_NAME:-envector}"
+      AWS_REQUEST_CHECKSUM_CALCULATION: "${AWS_REQUEST_CHECKSUM_CALCULATION:-}"
+      AWS_RESPONSE_CHECKSUM_VALIDATION: "${AWS_RESPONSE_CHECKSUM_VALIDATION:-}"
     restart: on-failure:10
+    healthcheck:
+      test: ["CMD", "/envector-orchestrator", "healthcheck"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    depends_on:
+      metadatadb-migrate:
+        condition: service_completed_successfully
 
   envector-compute:
     image: "${ENVECTOR_COMPUTE_IMAGE_NAME:-envector-compute}:${ENVECTOR_COMPUTE_TAG:-latest}"
@@ -163,8 +229,16 @@ services:
           cpus: '2.0'
           memory: 16G
     restart: on-failure:10
+    healthcheck:
+      test: ["CMD", "/app/envector-compute", "healthcheck"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
     depends_on:
-      - "envector-orchestrator"
+      envector-orchestrator:
+        condition: service_healthy
+        required: false
 
 networks:
   default:

@@ -12,6 +12,38 @@ serviceAccount:
   create: true
   name: ""
   annotations: {}
+  # Auto-mount the pods' ServiceAccount token. Least-privilege opt-out for the
+  # core envector workloads — endpoint/backend/orchestrator/compute/shaper and the
+  # audit service (audit-deployment) — plus the audit-logmq (redpanda) StatefulSet,
+  # embedded minio/postgres, and the cloud-sql-proxy (when cloudSQL.enabled), which
+  # all set this flag at the pod level too (so the opt-out is honored even with
+  # serviceAccount.create=false, where the chart does not own the externally managed
+  # SA object). Set false to stop mounting the token.
+  #
+  # CAVEAT 1 (ENFORCED): the k8s-lease election backend needs the in-cluster token.
+  # It is the default for backend and orchestrator, and an opt-in for compute
+  # (only active at replicas>1) and shaper (only when shaper.enabled). With
+  # automount off you MUST take the affected service off k8s-lease — the chart
+  # render fails fast otherwise (guard in templates/serviceaccount.yaml). The
+  # token-free alternatives differ per service: backend also accepts
+  # election.backend: "single-node"; orchestrator also accepts "postgres";
+  # compute and shaper have no other backend — set election.backend: "" to
+  # disable their election entirely.
+  #
+  # CAVEAT 2 (cloud-sql-proxy, disabled by default): automountServiceAccountToken
+  # controls the Kubernetes API projected SA token
+  # (/var/run/secrets/kubernetes.io/serviceaccount/token) — NOT the GCP IAM
+  # credentials cloud-sql-proxy's --auto-iam-authn uses, which under GKE Workload
+  # Identity (this chart's model — cloudSQL uses IAM DB auth via WI, no keyfile)
+  # come from the node metadata server via the KSA->GSA binding, independent of that
+  # projected token. So the proxy sets the pod-level override like every other pod
+  # (honoring the opt-out even with serviceAccount.create=false) and stays
+  # functional under Workload Identity with automount=false. The one exception is an
+  # auth path that DOES consume the projected SA token (Workload Identity
+  # Federation's direct STS token exchange, or a keyless non-WI setup): there
+  # automount=false disables the proxy's token and it is NOT guarded (the chart
+  # can't detect the auth path), so verify before running automount=false with
+  # cloudSQL.enabled.
   automountServiceAccountToken: true
 
 # External services that this chart depends on.
@@ -35,6 +67,14 @@ externalServices:
     bucket_name: <storage_bucket>
     hasHealthcheckEndpoint: false # Only for Minio.
 
+# Applies the schema migrations in an init container before the backend and
+# orchestrator start. Production deployments should apply them with a pre-deploy
+# migration Job or a DBA instead; set this to false only when one of those
+# applies them. The GCP Marketplace bundle keeps the default on purpose: its
+# unattended install has no step for a Job or a DBA.
+metadatadbMigrate:
+  enabled: true
+
 busybox:
   image:
     repository: busybox
@@ -47,25 +87,34 @@ labels: {}
 
 # Configuration for envector endpoint service
 endpoint:
+  # Every <service>.extraEnv: env overrides the ConfigMap's envFrom, but a name the template already sets in env
+  # would be duplicated, which server-side apply rejects; use the chart's own key (logLevel, env.*) for those.
+  # Values must be strings: quote them or use --set-string, or the API server rejects the EnvVar.
+  extraEnv: []
   # Use "endpoint" if your release/chart name already includes "envector"
   name: ""
   labels: {}
   image:
     repository: cryptolabinc/envector-endpoint
     tag: main
+    digest: ""
     pullPolicy: IfNotPresent
   service:
     type: ClusterIP
     port: 50050
     # type: LoadBalancer # Enable this for direct external access without ingress
     # nodePort: 30050 # Optionally specify a nodePort when using NodePort type
+    # gRPC L7 backend protocol for GKE Gateway (LB->pod). "kubernetes.io/h2c" =
+    # cleartext HTTP/2 so the endpoint pod needs no TLS. Left empty by default;
+    # auto-applied as h2c when publicTls.enabled=true. Set explicitly to override.
+    grpcAppProtocol: ""
     # Optional pod annotations for endpoint deployment
     annotations: {}
   health:
     enabled: true
     port: 8080
     liveness:
-      path: /health
+      path: /health/live
       initialDelaySeconds: 5
       periodSeconds: 10
       timeoutSeconds: 1 # Fail if it hangs for >1s
@@ -80,17 +129,21 @@ endpoint:
     enabled: false
     oidcIssuer: "" # Example: https://keycloak.example.com/realms/envector
     allowedAudiences: [] # Example: ["envector-cli"]
-    roleClaim: "envector_roles"
+    roleClaim: "roles"
     principalClaim: "principal_id"
     jwksUrl: ""
     capabilityPolicyJson: ""
+    defaultRole: "" # Opt-in fallback role for role-less validated tokens; empty = deny-by-default
     jwtLeewaySeconds: 0 # JWT validation clock-skew tolerance in seconds (0 = strict)
   admin:
     enabled: true
+  # Surfaces outside the client API.
+  grpcReflection: # Set enabled: true to discover the endpoint RPCs without the SDK.
+    enabled: false
+  backupAPI: # ExportSystem and the import RPCs. Set enabled: false to turn them off.
+    enabled: true
   logLevel: INFO
   replicas: 1
-  ha:
-    mode: active-active
   # Sized from the marketplace bench (50K/dim1024): bursty during insert.
   resources:
     requests:
@@ -105,12 +158,16 @@ endpoint:
 
 # Configuration for envector backend service
 backend:
+  extraEnv: []
   # Use "backend" if your release/chart name already includes "envector"
   name: ""
   labels: {}
+  # Pod annotations, such as the Istio CNI DB port exclusion in istio-mtls-guide.md.
+  podAnnotations: {}
   image:
     repository: cryptolabinc/envector-backend
     tag: main
+    digest: ""
     pullPolicy: IfNotPresent
   service:
     type: ClusterIP
@@ -119,7 +176,7 @@ backend:
     enabled: true
     port: 8080
     liveness:
-      path: /health
+      path: /health/live
       initialDelaySeconds: 30
       periodSeconds: 10
       timeoutSeconds: 3
@@ -140,6 +197,11 @@ backend:
     retryPeriodSeconds: 2
   env:
     shardSize: 4096
+    # IVF_VCT centroid reordering (docs/runbooks/vct-centroid-reordering.md).
+    # Roll a new version out with false and switch to true once every backend
+    # replica runs it: after the first centroid_orders row, an older backend
+    # must never load the index.
+    centroidReorderEnabled: true
   # Sized from the marketplace bench (50K/dim1024): bursty during insert.
   resources:
     requests:
@@ -154,12 +216,16 @@ backend:
 
 # Configuration for envector orchestrator service
 orchestrator:
+  extraEnv: []
   # Use "orchestrator" if your release/chart name already includes "envector"
   name: ""
   labels: {}
+  # Pod annotations, such as the Istio CNI DB port exclusion in istio-mtls-guide.md.
+  podAnnotations: {}
   image:
     repository: cryptolabinc/envector-orchestrator
     tag: main
+    digest: ""
     pullPolicy: IfNotPresent
   service:
     type: ClusterIP
@@ -169,7 +235,7 @@ orchestrator:
     enabled: true
     port: 8080
     liveness:
-      path: /health
+      path: /health/live
       initialDelaySeconds: 5
       periodSeconds: 10
       timeoutSeconds: 1 # Fail if it hangs for >1s
@@ -187,9 +253,9 @@ orchestrator:
     backend: k8s-lease
     lockID: "808707" # this value will be hashed internally
     leaseName: envector-orchestrator
-    leaseDurationSeconds: 6
-    renewDeadlineSeconds: 4
-    retryPeriodSeconds: 1
+    leaseDurationSeconds: 15
+    renewDeadlineSeconds: 10
+    retryPeriodSeconds: 2
   # Sized from the marketplace bench (50K/dim1024): light, low memory.
   resources:
     requests:
@@ -204,6 +270,7 @@ orchestrator:
 
 # Configuration for envector compute service
 compute:
+  extraEnv: []
   # Use "compute" if your release/chart name already includes "envector"
   name: ""
   labels: {}
@@ -211,6 +278,8 @@ compute:
   image:
     repository: cryptolabinc/envector-compute
     tag: main
+    digest: ""
+    gpuDigest: ""
     pullPolicy: IfNotPresent
   service:
     type: ClusterIP
@@ -220,7 +289,7 @@ compute:
     enabled: true
     port: 8080
     liveness:
-      path: /health
+      path: /health/live
       initialDelaySeconds: 30
       periodSeconds: 10
       timeoutSeconds: 5
@@ -246,6 +315,8 @@ compute:
     useTopk: false
     host: "0.0.0.0"
     numSearchHandler: 4
+    # Limit glibc malloc arenas to prevent memory retention (default: 8 * num_cpus)
+    mallocArenaMax: 2
   license:
     enabled: true
     tokenPath: "/envector/license/token.jwt"
@@ -290,6 +361,7 @@ compute:
 
 # Configuration for envector shaper service
 shaper:
+  extraEnv: []
   enabled: true
   name: ""
   labels: {}
@@ -298,6 +370,7 @@ shaper:
   image:
     repository: cryptolabinc/envector-shaper
     tag: main
+    digest: ""
     pullPolicy: IfNotPresent
   service:
     type: ClusterIP
@@ -307,7 +380,7 @@ shaper:
     enabled: true
     port: 8080
     liveness:
-      path: /health
+      path: /health/live
       initialDelaySeconds: 5
       periodSeconds: 10
       timeoutSeconds: 5
@@ -320,6 +393,9 @@ shaper:
       failureThreshold: 3
   logLevel: INFO
   election:
+    # "" (default): all replicas serve (N active); with replicas >= 2 the backend
+    # discovers every pod through the headless Service and loads keys into each.
+    # "k8s-lease": leader-only serving (1 active, N-1 standby), needs replicas >= 2.
     backend: ""
     leaseName: envector-shaper
     leaseDurationSeconds: 15
@@ -350,8 +426,7 @@ shaper:
   affinity: {}
   tolerations: []
 
-# Audit pipeline configuration
-# Deploys: Audit Service (gRPC), Redpanda (Kafka-compatible MQ), Vector sidecar on endpoint
+# This chart does not include the audit service. Use the Docker Compose audit overlay.
 audit:
   enabled: false
   name: ""
@@ -359,10 +434,13 @@ audit:
   image:
     repository: envector-audit
     tag: latest
+    digest: ""
     pullPolicy: IfNotPresent
+  logLevel: INFO
   service:
     type: ClusterIP
     port: 50052
+    httpPort: 58052 # REST gateway
   resources: {}
     # limits:
     #   cpu: "1"
@@ -381,6 +459,7 @@ audit:
     expectedIssuer: ""
     allowedAudiences: ""
     jwtLeewaySeconds: 0 # JWT validation clock-skew tolerance in seconds (0 = strict)
+    principalClaim: "sub" # JWT claim used as the audit principal
   # Kafka / message queue settings
   kafka:
     topic: "envector.audit.events.v1"
@@ -388,6 +467,11 @@ audit:
   # Audit storage bucket (reuses externalServices.storage credentials)
   storage:
     bucketName: "envector-audit"
+  # S3 Object Lock on the audit bucket; production requires enabled=true, mode=COMPLIANCE
+  objectLock:
+    enabled: false
+    mode: GOVERNANCE # GOVERNANCE or COMPLIANCE
+    retentionDays: 1 # default retention in days (production: 2190 or more)
   # Vector log agent — runs as sidecar in the endpoint pod
   logagent:
     image:
@@ -438,7 +522,13 @@ embeddedPostgres:
   enabled: false
   image:
     repository: postgres
-    tag: "16-alpine"
+    tag: "16.16-trixie"
+  # Must match the uid of the postgres user in the image (999 for Debian, 70 for alpine).
+  # fsGroup only changes group ownership: the storage class must apply it, and an
+  # existing PGDATA must already be owned by runAsUser.
+  securityContext:
+    runAsUser: 999
+    fsGroup: 999
   user: envector
   # password: auto-generated by Marketplace (GENERATED_PASSWORD).
   # For standalone Helm, set explicitly: --set embeddedPostgres.password=<value>
@@ -460,8 +550,10 @@ embeddedPostgres:
 embeddedMinio:
   enabled: false
   image:
-    repository: minio/minio
-    tag: "RELEASE.2024-11-07T00-52-20Z"
+    # Docker Hub deleted the minio/minio repository (community edition is
+    # source-only since 2026-04); this is our own build of that source.
+    repository: cryptolabinc/minio
+    tag: "2025-10-15-go1.26.11"
   rootUser: minioadmin
   # rootPassword: auto-generated by Marketplace (GENERATED_PASSWORD).
   # For standalone Helm, set explicitly: --set embeddedMinio.rootPassword=<value>
@@ -532,29 +624,112 @@ ubbagent:
   #   --set ubbagent.endpoint=disk
 
 # Observability (OpenTelemetry)
-# When enabled, creates a shared otel-config ConfigMap and injects it into all
-# service pods via envFrom.  OTEL_SERVICE_NAME is set per-service automatically.
+# When enabled, every service sends traces and metrics over OTLP through a
+# shared otel-config ConfigMap.
 observability:
   enabled: false
-  tracing:
+  # OTLP endpoint, e.g. "http://otel-collector.monitoring:4318"
+  endpoint: ""
+  # OTEL_EXPORTER_OTLP_PROTOCOL: "http/protobuf" (port 4318) or "grpc" (port 4317)
+  protocol: http/protobuf
+
+# --- Public TLS exposure (GKE Gateway + gRPC over HTTPS) ---
+# When enabled, deploys a GKE Gateway that terminates TLS on :443 and routes
+# gRPC (HTTP/2) to the endpoint Service. Goal: a Marketplace customer gets a
+# public HTTPS API by toggling one option, no self-managed load balancer.
+# Default off so nothing changes for existing installs.
+publicTls:
+  enabled: false
+  # Public hostname the cert + route bind to.
+  #   - LEAVE EMPTY (default) for the ONE-CLICK sslip.io path: an in-cluster
+  #     reconcile Job (sslip-reconcile-job.yaml) runs post-install/post-upgrade,
+  #     waits for the Gateway LB IP, derives the sslip.io host
+  #     (e.g. 34.1.2.3 -> "34-1-2-3.sslip.io"), and patches the live Gateway
+  #     listener, both HTTPRoutes, the cert-manager Certificate, the endpoint
+  #     OIDC issuer, and Keycloak's KC_HOSTNAME to that host — no manual
+  #     "deploy, read IP, helm upgrade" second step. Uses only the K8s API
+  #     (RBAC below), NO GCP IAM. Gated by autoSslipHost.
+  #   - Production / a domain you own: set host explicitly (e.g.
+  #     "envector.example.com") and point a DNS A-record at the Gateway IP. When
+  #     host is non-empty the reconcile Job does NOT run (autoSslipHost is auto-
+  #     off), and the host you set is used verbatim everywhere.
+  host: ""
+  # Auto-derive the sslip.io host from the Gateway LB IP via the reconcile Job.
+  # Default "auto": ON when publicTls.enabled=true AND host is empty; OFF once a
+  # host is set. Set to false to force the manual two-step even with an empty
+  # host, or true to run the Job (only meaningful with an empty host — a set host
+  # is always honored verbatim and the Job is skipped regardless).
+  autoSslipHost: auto
+  # Reconcile Job tunables (only used on the auto-derive path).
+  reconcile:
+    image:
+      # kubectl image for the reconcile Job. MUST ship a POSIX shell (/bin/sh) and
+      # busybox coreutils (tr/sed/grep/cut) — the Job runs `/bin/sh reconcile.sh`.
+      # Do NOT use registry.k8s.io/kubectl here: it is DISTROLESS (kubectl binary
+      # only, no shell), so the container fails to start with
+      # `exec: "/bin/sh": no such file or directory`. alpine/k8s bundles kubectl +
+      # busybox shell + coreutils. Overridable for air-gapped/mirror registries,
+      # but any replacement must also provide a shell + coreutils.
+      repository: alpine/k8s
+      tag: "1.30.5"
+      pullPolicy: IfNotPresent
+    # How long (seconds) the Job waits for the Gateway LB IP to appear before
+    # failing. GKE global external Gateways typically program an IP within a few
+    # minutes of first creation.
+    ipWaitTimeoutSec: 600
+    # Poll interval (seconds) while waiting for the LB IP.
+    ipPollIntervalSec: 10
+  gateway:
+    className: gke-l7-global-external-managed
+    # Optional name of a pre-reserved static global IP
+    # (gcloud compute addresses create <name> --global). Omit for an ephemeral IP.
+    addressName: ""
+    annotations: {}
+  # TLS Secret (type kubernetes.io/tls) referenced by the Gateway listener.
+  # Empty -> defaults to "<release>-<chart>-public-tls". Provide your own (BYO
+  # cert) or let cert-manager populate it below.
+  tlsSecretName: ""
+  certManager:
+    # Requires cert-manager CRDs + controller in the cluster. In-cluster ACME
+    # issuance needs NO GCP IAM -> the one-click-capable path.
     enabled: false
-    # OTLP collector endpoint, e.g. "http://otel-collector.tracing:4317"
-    endpoint: ""
-    # OTLP export protocol: "grpc" (default, HTTP/2) or "http/protobuf" (HTTP/1.1)
-    protocol: grpc
-    # Set to true when the collector endpoint does not use TLS
-    insecure: true
-  # Prometheus metrics scraping. Backend and shaper serve /metrics on the
-  # http-health port; these toggles wire that up to a scraper.
-  metrics:
-    # Google Cloud Managed Service for Prometheus (GMP). Renders a PodMonitoring
-    # per metrics-emitting component so Cloud Monitoring scrapes them with no
-    # self-managed Prometheus. Requires managed collection enabled on the GKE
-    # cluster (default on Autopilot; opt-in on Standard).
-    gmp:
-      enabled: false
-      # Scrape interval (Prometheus duration string).
-      interval: 30s
+    issuerRef:
+      name: "" # e.g. a letsencrypt ClusterIssuer
+      kind: ClusterIssuer
+  # Backend health check for the Gateway (endpoint serving port is gRPC and
+  # won't answer HTTP, so probe the http-health port). type: TCP | HTTP.
+  # For HTTP, path defaults to /health/ready — the endpoint HTTP health server
+  # serves /health/live and /health/ready but NOT "/", so a "/" probe 404s and GKE
+  # marks the backend unhealthy. Set path: /health/live for pure liveness (no backend
+  # coupling).
+  healthCheck:
+    type: TCP
+    path: "/health/ready"
+  # Backend request timeout (seconds) for the Gateway's Google Cloud LB backend
+  # service, applied via a GCPBackendPolicy on the endpoint Service. The LB
+  # default is 30s, which kills long-running endpoint gRPC calls — LoadIndex
+  # defaults to 60 min and CommitImport to 30 min — so healthy requests would be
+  # terminated mid-flight. Default 3900s (65 min) covers the 60-min LoadIndex
+  # with headroom. Set to 0 to skip creating the policy (use the LB default).
+  backendTimeoutSec: 3900
+
+# NetworkPolicies of this namespace: deny-all but peers in the namespace and DNS, the SDK to the endpoint, Keycloak
+# for the endpoint and audit, and the Kubernetes API for the components that use it. With publicTls the Gateway also reaches bundled Keycloak and the ACME HTTP-01 solver. No rule reaches another
+# namespace (the KMS), private ranges or the internet; extraEgress opens what a deployment needs beyond that.
+networkPolicy:
+  enabled: false
+  # Pod ranges of the nodes, excluded from "outside the cluster".
+  podCIDRs: []
+  # API server endpoint addresses (kubectl get endpoints kubernetes -n default) and their port.
+  apiServer: []
+  apiServerPort: 6443
+  # More pods allowed to the API, e.g. [{matchLabels: {app.kubernetes.io/name: alloy}}] for the monitoring chart.
+  apiPodSelectors: []
+  keycloakPort: 8080
+  # Egress rules, e.g. an external Postgres or MinIO, cloud-sql-proxy or ubbagent destinations.
+  extraEgress: []
+  # The namespace of the ingress controller in front of the chart's Ingress.
+  ingressControllerNamespace: ""
 
 # Ingress configuration
 ingress:
@@ -676,8 +851,212 @@ apptest:
   insertTimeoutS: 600
   # Pin pyenvector + numpy so a PyPI release does not silently break verify.
   # Bump alongside chart releases.
-  pyenvectorVersion: "1.6.0"
+  pyenvectorVersion: "1.6.5"
   numpyVersion: "2.1.3"
   # Pinned to a fixed SHA on the public SDK repo so a force-push to main does
   # not silently change verify behaviour. Bump together with pyenvectorVersion.
   e2eUrl: "https://raw.githubusercontent.com/CryptoLabInc/envector-python-sdk/e62e889835fe877d58dbfa6d13cf462280b6e27f/example/client_and_server/e2e/e2e.py"
+
+# --- Bundled Keycloak (optional, PRODUCTION-grade interim IdP) ---
+# When enabled, the chart deploys an embedded Keycloak in PRODUCTION mode
+# (`start`, not `start-dev`) backed by a dedicated persistent Postgres
+# (keycloak-postgres.yaml), and auto-bootstraps a realm/client/roles for
+# envector. The endpoint's auth env variables are wired to this Keycloak
+# automatically (this takes precedence over endpoint.auth.* when
+# bundledKeycloak.enabled=true).
+#
+# This is the interim, ships-to-real-customers auth for externally exposed
+# endpoints (until external-IdP support lands) — NOT a throwaway dev toy.
+# Realm/users/clients are PERSISTED on the Postgres PVC and survive pod
+# restarts. Customers who already run their own IdP should instead disable this
+# and set endpoint.auth.* directly (BYO IdP).
+#
+#   - Convenience: customer only enters admin email; password is generated.
+#   - The bundled Keycloak Service is ClusterIP for envector's internal JWKS
+#     fetch. To let external gRPC clients obtain tokens, either:
+#       * enable publicTls (adds a Keycloak HTTPRoute on the public host — see
+#         gateway.yaml; the endpoint issuer is auto-aligned to publicTls.host), OR
+#       * expose the keycloak-external Service (LoadBalancer) — but this path is
+#         NOT self-sufficient for issuer alignment. With publicTls off and only
+#         the LB enabled, configmap.yaml sets ENVECTOR_AUTH_OIDC_ISSUER to the
+#         INTERNAL Service URL (because bundledKeycloak.hostname is empty), while
+#         tokens fetched through the LB carry an issuer derived from the LB
+#         host/IP, so the endpoint rejects them. To use the LB you MUST also set
+#         bundledKeycloak.hostname (fronted by your own HTTPS termination) so the
+#         endpoint's expected issuer matches the tokens' `iss` — or use the
+#         explicit internal-issuer + Host-header workflow (guide §C.3 option C).
+#         See bundledKeycloak.hostname and externalService below.
+bundledKeycloak:
+  enabled: false
+  # MASTER-realm superuser username (KC_BOOTSTRAP_ADMIN_USERNAME) and the identity
+  # the bootstrap Job authenticates to the master realm with. INIT-ONLY, so treat
+  # it as SET-ONCE: it names the master admin created on the first start against an
+  # empty DB, and Keycloak does not rename that account on later starts. Changing
+  # this on a `helm upgrade` makes the Job's master login target a non-existent
+  # user and fails the post-upgrade hook (same failure mode as rotating
+  # bootstrapAdminPassword). To rotate the master admin, rename it inside Keycloak
+  # first, then update this value. Rotate the realm login via adminPassword instead.
+  adminUser: admin
+  # Required when enabled: the local-part becomes the initial admin username.
+  adminEmail: ""
+  # adminPassword is the REALM envector-admin user's password (the account you
+  # obtain tokens with, created in the `envector` realm from adminEmail).
+  # Provided via Marketplace GENERATED_PASSWORD; for direct helm install set it
+  # manually. This password IS rotatable: change it and `helm upgrade`, and the
+  # bootstrap Job re-sets that realm user's password. Note the Job now calls
+  # set-password UNCONDITIONALLY from this value on EVERY hook run (not only when
+  # the value changed) — the prior change-gate needed sha256sum/awk/python3 that
+  # the default Keycloak image lacks and a marker attribute KC 26 drops, so it
+  # could not work. Consequence: if you rotate this realm user's password in the
+  # Keycloak console, the next `helm upgrade` overwrites it back to adminPassword;
+  # keep the two in sync (see guide §C.4). It is DECOUPLED from the master-realm
+  # login (see bootstrapAdminPassword), so rotating it never fails the
+  # post-upgrade hook.
+  adminPassword: ""
+  # bootstrapAdminPassword is the MASTER-realm superuser password. It seeds the
+  # master admin on the FIRST start against an empty DB (KC_BOOTSTRAP_ADMIN_
+  # PASSWORD) AND is what the bootstrap Job logs in to the master realm with.
+  # KC_BOOTSTRAP_ADMIN_PASSWORD is init-only, so with the persistent Postgres PVC
+  # the stored master credential never rotates — this value MUST therefore stay
+  # STABLE for the life of the deployment (treat it as set-once). Keeping it
+  # separate from the rotatable adminPassword is what lets you rotate the realm
+  # admin password on `helm upgrade` without the Job's master login failing.
+  # Leave empty to fall back to adminPassword (fine for a fresh install, but then
+  # adminPassword must not be rotated); set it explicitly to a fixed value to make
+  # realm-user rotation safe. Marketplace supplies it as its own GENERATED_PASSWORD
+  # (generated once at deploy time, not re-entered on upgrade).
+  bootstrapAdminPassword: ""
+  realm: envector
+  clientId: envector-api
+  audience: envector
+  rolesClaim: envector_roles
+  # Default role assigned to the initial admin user (covers all envector
+  # operations; defined in the built-in capability policy).
+  initialAdminRole: envector_admin
+  # Public hostname Keycloak stamps as the token `iss` (KC_HOSTNAME), and the
+  # host its redirect URIs bind to. Leave empty for internal-only eval
+  # (hostnameStrict relaxed). When publicTls.enabled=true, publicTls.host takes
+  # precedence over this, so the issuer matches the endpoint's public route.
+  #
+  # ISSUER SCHEME: the endpoint expects an HTTPS issuer (https://<hostname>/realms/
+  # <realm>) whenever a hostname is set, but Keycloak resolves the `iss` scheme
+  # from the REQUEST. So setting hostname WITHOUT publicTls only works if you front
+  # Keycloak with your own HTTPS ingress/proxy (forwarding X-Forwarded-Proto=https).
+  # Hitting the plaintext externalService LB directly at http://<host>:8080 yields
+  # an http:// issuer that the endpoint rejects. For a turnkey HTTPS issuer use the
+  # publicTls Gateway.
+  hostname: ""
+  image:
+    repository: quay.io/keycloak/keycloak
+    tag: "26.0.6"
+    pullPolicy: IfNotPresent
+  resources:
+    requests:
+      cpu: 200m
+      memory: 512Mi
+    limits:
+      cpu: 1
+      memory: 1Gi
+  service:
+    port: 8080
+  # Health check for the Keycloak backend behind the public GKE Gateway
+  # (only used when publicTls.enabled=true). Keycloak 26 serves readiness on the
+  # dedicated management port 9000 (/health/ready); GKE's default probe against
+  # the serving port (8080) + "/" gets a 302 redirect and marks the backend
+  # unhealthy. type: HTTP (default, probes 9000 /health/ready) | TCP (probes the
+  # HTTP serving port if the management port is unreachable by the health checker).
+  healthCheck:
+    type: HTTP
+    port: 9000
+    path: "/health/ready"
+  # Dedicated persistent Postgres for Keycloak. Production mode forbids the
+  # in-memory H2 dev DB, so this is REQUIRED whenever bundledKeycloak.enabled.
+  # Separate from the enVector metadata DB (embeddedPostgres) so Keycloak state
+  # has its own lifecycle/PVC.
+  postgres:
+    image:
+      repository: postgres
+      tag: "16.16-trixie"
+      pullPolicy: IfNotPresent
+    # Must match the uid of the postgres user in the image (999 for Debian, 70 for alpine).
+    # fsGroup only changes group ownership: the storage class must apply it.
+    securityContext:
+      runAsUser: 999
+      fsGroup: 999
+    # database / user / password seed the Postgres role ON FIRST INIT ONLY. The
+    # official postgres image applies POSTGRES_* variables solely to an EMPTY data
+    # directory, so once the PVC is initialized these are effectively IMMUTABLE:
+    # changing them on a later `helm upgrade` updates the Secret but the running
+    # Postgres (on the persisted PVC) keeps the OLD credentials, and Keycloak — now
+    # reading the new Secret — can no longer connect. To rotate the Postgres
+    # password after init you MUST also change it inside the database, e.g.:
+    #   kubectl exec deploy/<release>-keycloak-db -- \
+    #     psql -U <old-user> -d <db> -c "ALTER ROLE <user> WITH PASSWORD '<new>';"
+    # then update this value so the Secret matches. Prefer leaving these fixed for
+    # the life of the bundled IdP. See the runbook's rotation section.
+    database: keycloak
+    user: keycloak
+    # password: provided via Marketplace GENERATED_PASSWORD; for direct helm
+    # install set this manually (required when bundledKeycloak.enabled=true).
+    # SET ONCE at PVC init — see the note above on rotation.
+    password: ""
+    storage:
+      size: 1Gi
+      # storageClassName: ""  # use cluster default if empty
+      # retain (default true): annotate the Keycloak DB PVC (and the paired
+      # master-admin / Postgres credential Secrets) with
+      # `helm.sh/resource-policy: keep` so a `helm upgrade` that flips
+      # bundledKeycloak.enabled OFF does NOT delete the volume — otherwise all
+      # realm/user/client state is lost and re-enabling starts from an empty
+      # database.
+      #
+      # RETENTION SCOPE — read carefully. The `keep` policy is AUTOMATIC only for
+      # DISABLE/UPGRADE within the SAME still-installed release: flip
+      # bundledKeycloak.enabled OFF then back ON via `helm upgrade` and the PVC is
+      # reattached transparently.
+      #
+      # A full `helm uninstall` (or Marketplace Application delete) does NOT give a
+      # self-service round-trip: `keep` ORPHANS the PVC + Secrets (they outlive the
+      # release, carrying stale `meta.helm.sh/release-*` ownership annotations), and
+      # a later `helm install` does NOT auto-adopt them — a fresh install can even
+      # FAIL with "invalid ownership metadata" when it tries to create objects that
+      # already exist. Reattaching kept state after uninstall REQUIRES the manual
+      # adoption steps in the runbook (reuse the same release name, relabel/
+      # re-annotate the PVC + Secrets to the new release, AND pass the original
+      # bootstrapAdminPassword and postgres.password, because the chart re-renders
+      # the adopted Secrets from values). Do NOT read "survives uninstall" as
+      # "reinstall just works".
+      #
+      # `kubectl delete pvc <release>-keycloak-db` (plus the paired Secrets) is the
+      # deliberate way to reset to a clean slate. Set retain=false ONLY if you keep
+      # an external backup/export of the Keycloak DB and want Helm to manage (delete)
+      # the PVC on disable/uninstall. See the runbook's Keycloak persistence /
+      # restore-after-uninstall section for the adoption procedure.
+      retain: true
+    # Omit to use the chart defaults (req 100m/256Mi, limit 1/512Mi). Keycloak's
+    # realm metadata is small; override for large user directories.
+    # resources:
+    #   requests: { cpu: "100m", memory: "256Mi" }
+    #   limits:   { cpu: "1",    memory: "512Mi" }
+  # LoadBalancer Service for reaching Keycloak from OUTSIDE the pod network
+  # WITHOUT publicTls. Disabled by default.
+  #
+  # SECURITY: this LB forwards straight to Keycloak's plaintext HTTP :8080
+  # (KC_HTTP_ENABLED=true; TLS is only ever terminated upstream). A PUBLIC LB
+  # would therefore carry the admin password + bearer tokens over cleartext
+  # during the password-grant login flow. So it defaults to an INTERNAL load
+  # balancer (internal=true -> networking.gke.io/load-balancer-type: "Internal"),
+  # reachable only from within the VPC.
+  #
+  # For PUBLIC, TLS-terminated external login the supported path is the publicTls
+  # Gateway (publicTls.enabled=true routes Keycloak's /realms over the public
+  # HTTPS host — see gateway.yaml), NOT this Service. Only set internal=false if
+  # you are deliberately fronting this LB with your own TLS (e.g. an external
+  # HTTPS proxy); annotations lets you attach the cloud-specific LB config.
+  externalService:
+    enabled: false
+    # true -> internal (VPC-only) LB (default, safe). false -> external/public LB
+    # (requires you to terminate TLS in front of it yourself).
+    internal: true
+    annotations: {}
+    port: 8080

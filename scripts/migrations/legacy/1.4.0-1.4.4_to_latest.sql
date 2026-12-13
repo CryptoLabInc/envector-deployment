@@ -1,3 +1,7 @@
+-- Do not use for releases with the metadatadb-migrate schema migration step:
+-- that step refuses a database without schema_migrations, so recreate PoC
+-- databases.
+--
 -- 1.4.0-1.4.4_to_latest.sql
 --
 -- In-place upgrade of a deployment on stable tags 1.4.0 – 1.4.4 (the 1.4.0-1.4.4 range)
@@ -93,7 +97,7 @@ ALTER TABLE task_queue ADD COLUMN IF NOT EXISTS operation_type text;
 --      it after reclaim. '' = none pending. Plain ADD COLUMN, no backfill.
 ALTER TABLE index_operations ADD COLUMN IF NOT EXISTS orphaned_blob_paths text DEFAULT '';
 
--- A4e. shards.row_add_count — single-row unzip+append count (ES2-2164). Caps the
+-- A4e. shards.row_add_count — single-row unzip+append count. Caps the
 --      append path at the EVI accumulator's RLWE degree (1024), and > 0 marks the
 --      shard as an appended raw shard for merge cutover. Merge-grown shards keep
 --      the 0 default, so no backfill.
@@ -133,7 +137,7 @@ CREATE INDEX IF NOT EXISTS idx_indexes_import_id
     ON indexes (import_id)
     WHERE import_id IS NOT NULL;
 
--- keys cleanup-worker getKeysWithStaleStatus probe (status IN pending/deleting).
+-- keys cleanup-worker getKeysWithStaleState probe (status IN pending/deleting).
 CREATE INDEX IF NOT EXISTS idx_keys_status_transient
     ON keys (status, updated_at)
     WHERE status IN ('pending', 'deleting');
@@ -183,6 +187,54 @@ SELECT index_name, '_default', index_name, 'active'
 FROM indexes
 WHERE parent_index_name = ''
 ON CONFLICT (index_name, partition_name) DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS centroid_orders (
+    index_id   BIGINT      PRIMARY KEY,
+    slot_order BYTEA       NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL,
+    CONSTRAINT fk_centroid_orders_index
+        FOREIGN KEY (index_id) REFERENCES indexes (index_id)
+        ON UPDATE CASCADE ON DELETE CASCADE
+);
+
+-- Retrieval mode and labels of an index (hybrid retrieval). An existing index
+-- is a vector index without labels, which the defaults give it.
+ALTER TABLE indexes ADD COLUMN IF NOT EXISTS retrieval_mode VARCHAR(10) NOT NULL DEFAULT 'vector';
+ALTER TABLE indexes ADD COLUMN IF NOT EXISTS tokenizer_label VARCHAR(256) NOT NULL DEFAULT '';
+ALTER TABLE indexes ADD COLUMN IF NOT EXISTS embedding_label VARCHAR(256) NOT NULL DEFAULT '';
+-- BM25 statistics of a hybrid index (hybrid design §4.4). A vector index and
+-- every existing index keep 0.
+ALTER TABLE indexes ADD COLUMN IF NOT EXISTS fts_n_live BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE indexes ADD COLUMN IF NOT EXISTS fts_sum_doc_len BIGINT NOT NULL DEFAULT 0;
+
+-- rekey_checkpoints: the objects an index rekey sent to shaper (replica, before
+-- sending) and has rewritten in place onto the new key (done), so a rekey
+-- re-issued after a restart skips the done ones and resends the rest to the
+-- same replica. Rows go with the commit.
+CREATE TABLE IF NOT EXISTS rekey_checkpoints (
+    request_id text        NOT NULL,
+    object_key text        NOT NULL,
+    replica    text        NOT NULL DEFAULT '',
+    done       boolean     NOT NULL DEFAULT false,
+    created_at timestamptz NOT NULL,
+    PRIMARY KEY (request_id, object_key)
+);
+
+-- rekey_run: the key rekey in progress, at most one (slot is always 1), from its
+-- start until its old key retires. Until it ends, a rekey of any other key pair
+-- is refused, so A→B finishes before B→C starts.
+CREATE TABLE IF NOT EXISTS rekey_run (
+    slot       integer     NOT NULL PRIMARY KEY,
+    old_key_id text        NOT NULL,
+    new_key_id text        NOT NULL,
+    request_id text        NOT NULL,
+    skip_fhe       boolean DEFAULT false NOT NULL,
+    rekey_metadata boolean DEFAULT false NOT NULL,
+    created_at timestamptz NOT NULL
+);
+-- A rekey_run made by an earlier script lacks the rekey choices.
+ALTER TABLE rekey_run ADD COLUMN IF NOT EXISTS skip_fhe boolean DEFAULT false NOT NULL;
+ALTER TABLE rekey_run ADD COLUMN IF NOT EXISTS rekey_metadata boolean DEFAULT false NOT NULL;
 
 COMMIT;
 

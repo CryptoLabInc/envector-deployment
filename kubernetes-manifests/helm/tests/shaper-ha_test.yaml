@@ -1,6 +1,6 @@
 suite: shaper ha routing and readiness
 tests:
-  - it: uses pod-level readiness and pod uid env for shaper k8s lease ha
+  - it: uses /health/ready and pod uid env for shaper k8s lease ha
     template: templates/shaper-deployment.yaml
     documentIndex: 1
     set:
@@ -25,13 +25,10 @@ tests:
           value: "2"
       - equal:
           path: spec.template.spec.containers[0].readinessProbe.httpGet.path
-          value: /health/pod-ready
+          value: /health/ready
       - equal:
           path: spec.template.spec.terminationGracePeriodSeconds
           value: 120
-      - matchRegex:
-          path: spec.template.spec.containers[0].lifecycle.preStop.exec.command[2]
-          pattern: /health/drain
 
   - it: selects only the active leader pod for the shaper service in ha mode
     template: templates/service.yaml
@@ -40,6 +37,18 @@ tests:
       compute.license.token: "dummy-token"
       shaper.election.backend: k8s-lease
       shaper.replicas: 2
+    asserts:
+      - equal:
+          path: spec.selector["envector.ai/shaper-leader"]
+          value: "true"
+
+  - it: selects only the active leader pod for single-replica shaper k8s lease
+    template: templates/service.yaml
+    documentIndex: 4
+    set:
+      compute.license.token: "dummy-token"
+      shaper.election.backend: k8s-lease
+      shaper.replicas: 1
     asserts:
       - equal:
           path: spec.selector["envector.ai/shaper-leader"]
@@ -56,7 +65,65 @@ tests:
       - notExists:
           path: spec.selector["envector.ai/shaper-leader"]
 
-  - it: keeps leader-only readiness disabled outside ha mode
+  - it: renders a headless shaper service that publishes only ready pods for active-active replicas
+    template: templates/shaper-deployment.yaml
+    set:
+      compute.license.token: "dummy-token"
+      shaper.election.backend: ""
+      shaper.replicas: 2
+    asserts:
+      - isKind:
+          of: Service
+        documentIndex: 0
+      - equal:
+          path: metadata.name
+          value: RELEASE-NAME-envector-chart-shaper-headless
+        documentIndex: 0
+      - equal:
+          path: spec.clusterIP
+          value: None
+        documentIndex: 0
+      - notExists:
+          path: spec.publishNotReadyAddresses
+        documentIndex: 0
+      - isKind:
+          of: Deployment
+        documentIndex: 1
+
+  - it: points the backend at the headless shaper service for active-active replicas
+    template: templates/backend-deployment.yaml
+    set:
+      compute.license.token: "dummy-token"
+      shaper.election.backend: ""
+      shaper.replicas: 2
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].env[?(@.name=="ENVECTOR_SHAPER_ADDRESS")].value
+          value: dns:///RELEASE-NAME-envector-chart-shaper-headless:50052
+
+  - it: keeps the backend on the shaper cluster ip service for a single replica
+    template: templates/backend-deployment.yaml
+    set:
+      compute.license.token: "dummy-token"
+      shaper.election.backend: ""
+      shaper.replicas: 1
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].env[?(@.name=="ENVECTOR_SHAPER_ADDRESS")].value
+          value: dns:///RELEASE-NAME-envector-chart-shaper:50052
+
+  - it: keeps the backend on the leader-only shaper service in ha mode
+    template: templates/backend-deployment.yaml
+    set:
+      compute.license.token: "dummy-token"
+      shaper.election.backend: k8s-lease
+      shaper.replicas: 2
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].env[?(@.name=="ENVECTOR_SHAPER_ADDRESS")].value
+          value: dns:///RELEASE-NAME-envector-chart-shaper:50052
+
+  - it: uses /health/ready outside ha mode
     template: templates/shaper-deployment.yaml
     set:
       compute.license.token: "dummy-token"

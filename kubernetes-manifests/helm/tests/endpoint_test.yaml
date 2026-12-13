@@ -9,6 +9,32 @@ tests:
           path: spec.template.spec.containers[0].env[?(@.name=="GOMAXPROCS")].valueFrom.resourceFieldRef.resource
           value: limits.cpu
 
+  - it: leaves gRPC reflection off and the backup API on by default
+    template: templates/endpoint-deployment.yaml
+    set:
+      compute.license.token: "dummy-token"
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].env[?(@.name=="ENVECTOR_GRPC_REFLECTION_ENABLED")].value
+          value: "false"
+      - equal:
+          path: spec.template.spec.containers[0].env[?(@.name=="ENVECTOR_BACKUP_API_ENABLED")].value
+          value: "true"
+
+  - it: turns gRPC reflection on and the backup API off
+    template: templates/endpoint-deployment.yaml
+    set:
+      compute.license.token: "dummy-token"
+      endpoint.grpcReflection.enabled: true
+      endpoint.backupAPI.enabled: false
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].env[?(@.name=="ENVECTOR_GRPC_REFLECTION_ENABLED")].value
+          value: "true"
+      - equal:
+          path: spec.template.spec.containers[0].env[?(@.name=="ENVECTOR_BACKUP_API_ENABLED")].value
+          value: "false"
+
   - it: rejects the pre-rename endpoint.webui key instead of skipping it silently
     template: templates/endpoint-deployment.yaml
     set:

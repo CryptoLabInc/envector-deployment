@@ -1,0 +1,63 @@
+suite: extra env per service
+set:
+  compute.license.token: "dummy-token"
+tests:
+  - it: appends endpoint.extraEnv to the endpoint container
+    template: templates/endpoint-deployment.yaml
+    documentSelector: {path: kind, value: Deployment}
+    set:
+      endpoint.extraEnv: [{name: EXTRA_A, value: a}]
+    asserts:
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: EXTRA_A, value: a}}
+
+  - it: appends backend.extraEnv to the backend container
+    template: templates/backend-deployment.yaml
+    documentSelector: {path: kind, value: Deployment}
+    set:
+      backend.extraEnv: [{name: EXTRA_A, value: a}]
+    asserts:
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: EXTRA_A, value: a}}
+
+  - it: appends orchestrator.extraEnv to the orchestrator container
+    template: templates/orchestrator-deployment.yaml
+    documentSelector: {path: kind, value: StatefulSet}
+    set:
+      orchestrator.extraEnv: [{name: EXTRA_A, value: a}]
+    asserts:
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: EXTRA_A, value: a}}
+
+  - it: appends compute.extraEnv to the compute container
+    template: templates/compute-deployment.yaml
+    documentSelector: {path: kind, value: StatefulSet}
+    set:
+      compute.extraEnv: [{name: MALLOC_ARENA_MAX, value: "2"}]
+    asserts:
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: MALLOC_ARENA_MAX, value: "2"}}
+
+  - it: appends shaper.extraEnv to the default shaper Deployment
+    template: templates/shaper-deployment.yaml
+    documentSelector: {path: kind, value: Deployment}
+    set:
+      shaper.extraEnv: [{name: EXTRA_A, value: a}]
+    asserts:
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: EXTRA_A, value: a}}
+
+  - it: appends shaper.extraEnv to the leader-only HA shaper StatefulSet
+    template: templates/shaper-deployment.yaml
+    documentSelector: {path: kind, value: StatefulSet}
+    set:
+      shaper.election.backend: k8s-lease
+      shaper.replicas: 2
+      shaper.extraEnv: [{name: EXTRA_A, value: a}]
+    asserts:
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: EXTRA_A, value: a}}
+
+  - it: keeps compute.extraEnv out of the ubbagent sidecar
+    template: templates/compute-deployment.yaml
+    documentSelector: {path: kind, value: StatefulSet}
+    set:
+      reportingSecret: rs
+      compute.extraEnv: [{name: EXTRA_A, value: a}]
+    asserts:
+      - equal: {path: "spec.template.spec.containers[1].name", value: ubbagent}
+      - notContains: {path: "spec.template.spec.containers[1].env", content: {name: EXTRA_A, value: a}}

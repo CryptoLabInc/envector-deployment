@@ -1,0 +1,10 @@
+suite: public chart audit support
+tests:
+  - it: directs audit users to the Compose overlay
+    template: templates/endpoint-deployment.yaml
+    set:
+      compute.license.createSecret: false
+      audit.enabled: true
+    asserts:
+      - failedTemplate:
+          errorMessage: This chart does not include the audit service. Use the Docker Compose audit overlay.
