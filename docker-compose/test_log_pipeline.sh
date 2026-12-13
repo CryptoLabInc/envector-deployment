@@ -15,7 +15,17 @@ cleanup() {
 }
 trap cleanup EXIT
 
-printf '#!/usr/bin/env bash\nfor a in "$@"; do [[ $a == logs ]] && exec sleep 600; done\nexit 0\n' > "$tmp/docker"
+cat > "$tmp/docker" <<'STUB'
+#!/usr/bin/env bash
+while (( $# )); do
+  case "$1" in
+    -p) project=$2; shift ;;
+    config) echo "name: $project"; exit 0 ;;
+    logs) exec sleep 600 ;;
+  esac
+  shift
+done
+STUB
 chmod +x "$tmp/docker"
 : > "$tmp/.env"
 

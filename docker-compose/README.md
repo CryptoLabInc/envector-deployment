@@ -13,14 +13,12 @@ postgres:               postgres:16.16-trixie
 minio:                  cryptolabinc/minio:2025-10-15-go1.26.11
 ```
 
-PostgreSQL 16 does not start on a data directory written by PostgreSQL 14, and every
-Compose stack that ran `postgres:14.9` has one. By default the metadata Postgres keeps it in
-an anonymous volume, which Compose reattaches when it recreates the container for the new
-image. With `--keycloak` or `--audit` it is in the bind mount `./volumes/pgdata`, and
-Keycloak keeps its own in the Keycloak database volume. Stop the stack with
-`./start_envector.sh --down --down-volumes`, delete `./volumes/pgdata` if it exists, and
-start it again; Keycloak imports its realm again on start. This is a full reset: it also
-removes the KMS shares and pins in `.kms/`.
+**Upgrading to 1.6.5 requires a fresh metadata database and object-storage bucket.**
+PostgreSQL 16 cannot open PostgreSQL 14 data directories. Even a database that already
+records migration `000001` may have the older schema. Keep the old database, bucket,
+Keycloak data and KMS recovery material intact. Use a separate checkout, a new
+`COMPOSE_PROJECT_NAME`, fresh volume directories and a new `ENVECTOR_STORAGE_BUCKET_NAME`.
+Reload the source data and verify searches before switching traffic.
 
 The `cryptolabinc/envector-*` images are private, so run `docker login` before the
 first `docker compose up`. MinIO is ours too — Docker Hub deleted the upstream
@@ -28,7 +26,7 @@ first `docker compose up`. MinIO is ours too — Docker Hub deleted the upstream
 
 These Compose files require all five application service images (endpoint,
 backend, orchestrator, shaper, and compute, including GPU variants) to include
-the `healthcheck` subcommand introduced in PR #2638. Set `VERSION_TAG` to a
+the `healthcheck` subcommand. Set `VERSION_TAG` to a
 compatible build before starting the stack. Do not use `latest` until a stable
 release containing that change has been published: the release workflow updates
 `latest` only for stable SemVer releases, so it can still select older binaries.
@@ -66,7 +64,7 @@ Optional: you can login manually ahead of time if you prefer.
 ## ✅ Step 2. Prepare Environment
 
 ```bash
-cd deployment/docker-compose
+cd docker-compose
 # If .env is missing, ./start_envector.sh will auto-create it from .env.example
 cp .env.example .env  # optional
 ```
@@ -137,7 +135,7 @@ Recommended (helper script in this directory):
 # Stop the stack (use -p if you set a project)
 ./start_envector.sh --down    # also tears down GPU services automatically
 # e.g., ./start_envector.sh -p my-envector --down
-# Remove volumes as well when stopping
+# Disposable environments only. This destroys recovery data.
 ./start_envector.sh --down --down-volumes
 # NOTE: --down stops envector, then the KMS and Keycloak projects and keeps their volumes
 # and the KMS shares and pins. --down-volumes also removes them (the Keycloak realm
@@ -259,7 +257,7 @@ docker compose down
 # Using the helper script
 # Keep volumes (default)
 ./start_envector.sh --down
-# Remove volumes (docker named/anonymous only)
+# Disposable environments only. This destroys recovery data.
 ./start_envector.sh --down --down-volumes
 # Also removes the Keycloak realm database and the KMS shares and pins (.kms/); the metadata
 # Postgres bind mount of --keycloak/--audit stays: rm -rf ./volumes/pgdata for a full reset

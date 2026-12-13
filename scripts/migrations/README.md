@@ -2,7 +2,7 @@
 
 스키마 마이그레이션을 도입한 릴리스부터 metadatadb의 공통 테이블은 서비스 이미지에 들어 있는 SQL 마이그레이션 파일로 정의하고, 적용한 버전을 DB의 `schema_migrations`에 남긴다. backend와 orchestrator는 DB의 버전이 자기 이미지의 마지막 파일과 같을 때만 기동한다.
 
-> 운영 배포는 배포 전에 스키마를 적용한다. Docker Compose, Swarm, Helm 설정의 `metadatadb-migrate` 단계는 개발용이다. Helm에서는 `metadatadbMigrate.enabled: false`로 이 단계를 끈다.
+> For 1.6.5, use a fresh database and bucket even if an older database reports version 000001. Keep automatic migration enabled on GCP Marketplace. Disable it in self-managed Helm only after a Job or DBA has applied the schema.
 
 ## 적용 방법
 

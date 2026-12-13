@@ -183,7 +183,9 @@ enVector ships optional overlays that layer managed key custody, authentication,
 
 ## ⬆️ Upgrading & Migrations
 
-Releases with schema migrations apply the database schema in a dedicated step: the one-shot `metadatadb-migrate` service in Docker Compose and the `metadatadb-migrate` init container of the backend and orchestrator pods in Helm run before the backend and orchestrator start, while the one-shot `metadatadb-migrate` service in Swarm has no start-order guarantee and retries until it succeeds. These steps are meant for development; a production deployment should apply the schema with a pre-deploy migration job that runs `/envector-backend migrate` from the backend image, and set `metadatadbMigrate.enabled: false` in Helm. In Docker Compose the step stays and finds the schema up to date. The migrate command retries the database connection 30 times, 1 second apart, so the Compose step also waits for an external database. The backend and orchestrator check the schema version when they start and exit unless the database is at the release's last migration. A database created by a release before schema migrations cannot be upgraded; recreate it.
+**For 1.6.5, start with a fresh metadata database and object-storage bucket.** The initial schema changed even for installations already at migration `000001`. Preserve the original environment and reload data from source. Older backups cannot be imported.
+
+Compose runs `metadatadb-migrate` once before backend and orchestrator start. Swarm retries until the migration succeeds. Helm runs a migration init container by default. Keep it enabled on GCP Marketplace. On self-managed Helm, set `metadatadbMigrate.enabled: false` only after a DBA or a pre-deployment Job has applied the schema. Run `/envector-backend migrate` using the matching backend image.
 
 See [`scripts/migrations/`](scripts/migrations/) for how to apply the schema migrations. The scripts in [`scripts/migrations/legacy/`](scripts/migrations/legacy/) upgrade databases only up to releases before schema migrations:
 
