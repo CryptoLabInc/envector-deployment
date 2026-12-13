@@ -219,7 +219,17 @@ Troubleshooting checklist
 
 ## Network Isolation (NetworkPolicy)
 
-The chart's `networkPolicy.*` values restrict traffic for the enVector namespace. Set `networkPolicy.enabled=true` to enable them. The KMS and Keycloak run in namespaces of their own (`<namespace>-kms`, `<namespace>-keycloak`), so the three stacks cannot reach each other except that enVector and the KMS reach Keycloak. The SDK, outside the cluster, carries data between enVector and the KMS.
+The chart's `networkPolicy.*` values restrict traffic for the enVector namespace. Supply the pod ranges and API server addresses before enabling the policy. The KMS and Keycloak run in namespaces of their own (`<namespace>-kms`, `<namespace>-keycloak`), so the three stacks cannot reach each other except that enVector and the KMS reach Keycloak. The SDK, outside the cluster, carries data between enVector and the KMS.
+
+Check the node pod CIDRs with `kubectl get nodes -o custom-columns=NODE:.metadata.name,CIDRS:.spec.podCIDRs` and the API addresses and port with `kubectl -n default get endpoints kubernetes -o yaml`. If your CNI allocates its own ranges, use the ranges reported by the CNI. Replace all example addresses with your cluster's values in your Helm values file.
+
+```yaml
+networkPolicy:
+  enabled: true
+  podCIDRs: ["10.42.0.0/16"]
+  apiServer: ["192.0.2.10"]
+  apiServerPort: 6443
+```
 
 - Deny all, except peers in the namespace and DNS.
 - The SDK reaches only the endpoint gRPC and health ports from outside.

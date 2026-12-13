@@ -110,8 +110,8 @@ Recommended (helper script in this directory):
 # KMS as its own compose project <project>-kms (kms_stack.sh in the exported HE_KMS_COMPOSE_DIR: TLS, lifecycle journal).
 # Prints HE_KMS_GRPC_ADDRESS, HE_KMS_HTTP_ADDRESS and HE_KMS_CA_FILE; state is kept in ./.kms/
 # (development only). Variants: --kms-bao, --kms-audit, --kms-file FILE.
-# Start order is Keycloak, KMS, envector. KMS installation and operation:
-# the KMS README
+# Set KEYCLOAK_REALM=he-kms and HE_KMS_ROLES_CLIENT_SECRET in .env before startup.
+# Export HE_KMS_COMPOSE_DIR as the directory containing the separately installed kms_stack.sh.
 ./start_envector.sh --kms --keycloak
 
 # Publish ports on another address for an SDK on another host (default 127.0.0.1)

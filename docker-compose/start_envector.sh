@@ -213,7 +213,7 @@ prompt_version_if_needed() {
   if "$has_inline_version" || ! "$PROMPT_VERSION"; then
     return 0
   fi
-  local default_tag="${VERSION_TAG:-latest}"
+  local default_tag="${VERSION_TAG:-1.6.5}"
   local input
   read -rp "enVector version tag [${default_tag}]: " input || true
   if [[ -z "${input}" ]]; then
@@ -227,7 +227,7 @@ check_or_login_dockerhub() {
   if ! "$CHECK_DOCKERHUB"; then
     return 0
   fi
-  local tag_for_check=${1:-latest}
+  local tag_for_check=${1:-1.6.5}
   local image="cryptolabinc/envector-endpoint:${tag_for_check}"
   echo "Checking Docker Hub access for ${image} ... (this may take a few seconds)"
   if docker manifest inspect "${image}" >/dev/null 2>&1; then
@@ -437,7 +437,7 @@ HE_KMS_COMPOSE_DIR="${HE_KMS_COMPOSE_DIR:-}"
 if [[ -n "$HE_KMS_COMPOSE_DIR" && "$HE_KMS_COMPOSE_DIR" != /* ]]; then HE_KMS_COMPOSE_DIR="${ORIG_PWD}/${HE_KMS_COMPOSE_DIR}"; fi
 if ! "$DOWN" && ! "$CONFIG_MODE" && ! "$DRY_RUN" && { "$KMS" || "$KMS_BAO"; } \
    && [[ -z "$HE_KMS_COMPOSE_DIR" || ! -x "${HE_KMS_COMPOSE_DIR}/kms_stack.sh" ]]; then
-  echo "No kms_stack.sh in ${HE_KMS_COMPOSE_DIR}; export HE_KMS_COMPOSE_DIR as the KMS docker-compose directory (the env file does not set it)." >&2
+  echo "To locate kms_stack.sh, export HE_KMS_COMPOSE_DIR as the KMS docker-compose directory (the env file does not set it)." >&2
   exit 1
 fi
 
@@ -454,7 +454,7 @@ fi
 if ! "$DOWN" && ! "$CONFIG_MODE" && ! "$DRY_RUN" && "$ENABLE_PREFLIGHTS"; then
   require_docker
   require_docker_compose_v2
-  probe_tag="${chosen_version:-${VERSION_TAG:-latest}}"
+  probe_tag="${chosen_version:-${VERSION_TAG:-1.6.5}}"
   check_or_login_dockerhub "${probe_tag}"
   ensure_license
   prompt_version_if_needed

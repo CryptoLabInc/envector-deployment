@@ -96,7 +96,7 @@ endpoint:
   labels: {}
   image:
     repository: cryptolabinc/envector-endpoint
-    tag: main
+    tag: "1.6.5"
     digest: ""
     pullPolicy: IfNotPresent
   service:
@@ -166,7 +166,7 @@ backend:
   podAnnotations: {}
   image:
     repository: cryptolabinc/envector-backend
-    tag: main
+    tag: "1.6.5"
     digest: ""
     pullPolicy: IfNotPresent
   service:
@@ -224,7 +224,7 @@ orchestrator:
   podAnnotations: {}
   image:
     repository: cryptolabinc/envector-orchestrator
-    tag: main
+    tag: "1.6.5"
     digest: ""
     pullPolicy: IfNotPresent
   service:
@@ -277,7 +277,7 @@ compute:
   variant: cpu
   image:
     repository: cryptolabinc/envector-compute
-    tag: main
+    tag: "1.6.5"
     digest: ""
     gpuDigest: ""
     pullPolicy: IfNotPresent
@@ -369,7 +369,7 @@ shaper:
   terminationGracePeriodSeconds: 120
   image:
     repository: cryptolabinc/envector-shaper
-    tag: main
+    tag: "1.6.5"
     digest: ""
     pullPolicy: IfNotPresent
   service:
@@ -948,7 +948,7 @@ bundledKeycloak:
   hostname: ""
   image:
     repository: quay.io/keycloak/keycloak
-    tag: "26.0.6"
+    tag: "26.8.2"
     pullPolicy: IfNotPresent
   resources:
     requests:

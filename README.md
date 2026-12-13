@@ -202,10 +202,10 @@ The KMS is configured only with `HE_KMS_*` variables; an `ENVECTOR_KMS_*` settin
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `ENVECTOR_ENDPOINT_TAG` | endpoint service image tag | `latest` |
-| `ENVECTOR_BACKEND_TAG` | backend service image tag | `latest` |
-| `ENVECTOR_ORCHESTRATOR_TAG` | orchestrator service image tag | `latest` |
-| `ENVECTOR_COMPUTE_TAG` | compute service image tag | `latest` |
+| `ENVECTOR_ENDPOINT_TAG` | endpoint service image tag | `1.6.5` |
+| `ENVECTOR_BACKEND_TAG` | backend service image tag | `1.6.5` |
+| `ENVECTOR_ORCHESTRATOR_TAG` | orchestrator service image tag | `1.6.5` |
+| `ENVECTOR_COMPUTE_TAG` | compute service image tag | `1.6.5` |
 | `ENVECTOR_LOG_LEVEL` | Logging level | `INFO` |
 | `ENVECTOR_ENDPOINT_HOST_PORT` | endpoint external port | `50050` |
 

@@ -113,3 +113,15 @@ tests:
       - equal:
           path: spec.template.spec.containers[1].securityContext.runAsNonRoot
           value: true
+
+  - it: forwards registry credentials to embedded MinIO
+    template: templates/embedded-minio.yaml
+    set:
+      imagePullSecrets: [regcred]
+    documentSelector:
+      path: kind
+      value: StatefulSet
+    asserts:
+      - equal:
+          path: spec.template.spec.imagePullSecrets[0].name
+          value: regcred

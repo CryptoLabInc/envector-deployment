@@ -49,6 +49,12 @@ spec:
         app: {{ include "envector-chart.fullname" . }}
         component: embedded-minio
     spec:
+      {{- if .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- range .Values.imagePullSecrets }}
+        - name: {{ . }}
+        {{- end }}
+      {{- end }}
       serviceAccountName: {{ include "envector-chart.serviceAccountName" . }}
       # Pod-level override honors the opt-out even with serviceAccount.create=false,
       # where the chart does not own (and cannot modify) the externally managed SA.

@@ -1,7 +1,7 @@
 {{- if .Values.networkPolicy.enabled }}
 {{- $np := .Values.networkPolicy }}
 {{- if or (not $np.podCIDRs) (not $np.apiServer) }}
-{{- fail "networkPolicy.enabled needs networkPolicy.podCIDRs and networkPolicy.apiServer (scripts/start_envector_k8s.sh reads them from the cluster)" }}
+{{- fail "networkPolicy.enabled needs networkPolicy.podCIDRs and networkPolicy.apiServer" }}
 {{- end }}
 {{- $app := include "envector-chart.fullname" . }}
 {{- $publicTls := eq (toString .Values.publicTls.enabled) "true" }}
