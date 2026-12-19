@@ -1,0 +1,15 @@
+services:
+  standalone:
+    image: ${ENVECTOR_STANDALONE_IMAGE:-cryptolabinc/envector-standalone:latest}
+    healthcheck:
+      start_period: ${ENVECTOR_HEALTH_START_PERIOD:-10m}
+    stop_grace_period: ${ENVECTOR_STOP_GRACE_PERIOD:-12m}
+    environment:
+      ENVECTOR_STANDALONE_START_TIMEOUT: ${ENVECTOR_STANDALONE_START_TIMEOUT:-10m}
+    ports:
+      - "127.0.0.1:${ENVECTOR_STANDALONE_PORT:-50050}:50050"
+    volumes:
+      - standalone-data:/data
+
+volumes:
+  standalone-data:
