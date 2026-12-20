@@ -1,0 +1,20 @@
+services:
+  standalone:
+    image: ${ENVECTOR_STANDALONE_IMAGE:-cryptolabinc/envector-standalone:latest}
+    healthcheck:
+      start_period: ${ENVECTOR_HEALTH_START_PERIOD:-10m}
+    stop_grace_period: ${ENVECTOR_STOP_GRACE_PERIOD:-12m}
+    ports:
+      - "127.0.0.1:50050:50050"
+    environment:
+      ENVECTOR_STANDALONE_START_TIMEOUT: ${ENVECTOR_STANDALONE_START_TIMEOUT:-10m}
+      ENVECTOR_AUTH_OIDC_ISSUER: ${KEYCLOAK_ISSUER:?Set KEYCLOAK_ISSUER}
+      ENVECTOR_AUTH_ALLOWED_AUDIENCES: ${ENVECTOR_AUDIENCE:?Set ENVECTOR_AUDIENCE}
+      ENVECTOR_AUTH_JWKS_URL: ${KEYCLOAK_JWKS_URL:-}
+      ENVECTOR_AUTH_ROLE_CLAIM: roles
+      ENVECTOR_AUTH_PRINCIPAL_CLAIM: ${ENVECTOR_PRINCIPAL_CLAIM:-sub}
+    volumes:
+      - standalone-team-data:/data
+
+volumes:
+  standalone-team-data:
