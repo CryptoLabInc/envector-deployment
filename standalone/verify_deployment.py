@@ -1,6 +1,7 @@
 """Verify an enVector Standalone deployment with a fixed similarity-search sample."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -33,6 +34,12 @@ def token_from_file(name):
     if not token:
         raise ValueError(f"{name} points to an empty token file")
     return token
+
+
+def has_key_bundle(key_path, key_id):
+    bundle = key_path / key_id
+    required = ("EncKey.clke", "EvalKey.clke", "SecKey.clke", "MetadataKey.clke")
+    return all((bundle / name).is_file() for name in required)
 
 
 def is_loopback(address):
@@ -114,6 +121,7 @@ def search_index():
 
 def verify_status(address, secure, token=None):
     import grpc
+    from pyenvector.proto_gen.v2.common.type_pb2 import ReturnCode
     from pyenvector.proto_gen.v2.endpoint.endpoint_api_pb2_grpc import EndpointServiceStub
     from pyenvector.proto_gen.v2.endpoint.endpoint_message_pb2 import GetIndexSummaryRequest
 
@@ -129,14 +137,19 @@ def verify_status(address, secure, token=None):
         try:
             if token:
                 no_rows = iter(())
-                stub.PersistBatch(no_rows, metadata=(("authorization", f"Bearer {token}"),), timeout=10)
+                response = stub.PersistBatch(no_rows, metadata=(("authorization", f"Bearer {token}"),), timeout=10)
             else:
-                stub.GetIndexSummary(GetIndexSummaryRequest(index_name=INDEX_NAME), timeout=10)
+                response = stub.GetIndexSummary(GetIndexSummaryRequest(index_name=INDEX_NAME), timeout=10)
         except grpc.RpcError as exc:
             if exc.code() == expected:
                 return {"operation": operation, "grpc_status": exc.code().name}
             raise RuntimeError(f"{operation}: expected {expected.name}, received {exc.code().name}") from None
-        raise RuntimeError(f"{operation}: expected {expected.name}, received OK")
+        # Standalone can report a denial in the response header even when gRPC succeeds.
+        expected_code = ReturnCode.PermissionDenied if token else ReturnCode.AuthenticationError
+        code = response.header.return_code
+        if code != expected_code:
+            raise RuntimeError(f"{operation}: expected {expected.name}, received gRPC OK with return_code={code}")
+        return {"operation": operation, "return_code": ReturnCode.Name(code)}
 
 
 def run(command):
@@ -151,22 +164,34 @@ def run(command):
     from pyenvector.client.client import EnvectorClient
 
     token = token_from_file("ENVECTOR_ACCESS_TOKEN_FILE")
-    kms_address = os.getenv("ENVECTOR_KMS_ADDRESS")
-    kms_secure = env_flag("ENVECTOR_KMS_TLS", True)
+    kms_address = os.getenv("ENVECTOR_KMS_ADDRESS") or None
+    kms_secure = True
+    kms_token = None
     key_id = os.getenv("ENVECTOR_DEMO_KEY_ID", "standalone_demo_key")
     writes = command in {"local", "seed"}
     key_path = None
-    if command not in {"local", "verify-persisted"} and (not token or not kms_address):
-        raise ValueError("Team commands require ENVECTOR_ACCESS_TOKEN_FILE and ENVECTOR_KMS_ADDRESS")
+    team = command not in {"local", "verify-persisted"}
+    if team and not token:
+        raise ValueError("Team commands require ENVECTOR_ACCESS_TOKEN_FILE")
     if kms_address:
+        kms_secure = env_flag("ENVECTOR_KMS_TLS", True)
         if not kms_secure and not is_loopback(kms_address):
             raise ValueError("Environment requires KMS TLS for a non-loopback address")
+        kms_token = token_from_file("ENVECTOR_KMS_ACCESS_TOKEN_FILE")
+    elif team:
+        path = os.getenv("ENVECTOR_KEY_PATH")
+        key_path = Path(path).expanduser() if path else None
+        if key_path is None or not key_path.is_dir():
+            raise ValueError("Set ENVECTOR_KEY_PATH to an existing directory for the shared Team keys")
+        if not writes and not has_key_bundle(key_path, key_id):
+            raise ValueError(f"Set ENVECTOR_KEY_PATH to the directory containing the key bundle for {key_id!r}")
     else:
         if not is_loopback(address):
             raise ValueError("Use a loopback address for the local sample key")
         key_path = Path(os.getenv("ENVECTOR_DEMO_KEY_PATH", ".envector-demo-keys")).expanduser()
         key_path.mkdir(mode=0o700, parents=True, exist_ok=True)
 
+    check_registration = command == "seed" and not kms_address and not has_key_bundle(key_path, key_id)
     client = EnvectorClient().init(
         address=address,
         access_token=token,
@@ -178,11 +203,11 @@ def run(command):
         index_encryption="cipher",
         query_encryption="plain",
         metadata_encryption=True,
-        auto_key_setup=writes,
+        auto_key_setup=writes and not check_registration,
         kms_address=kms_address,
         kms_secure=kms_secure,
         kms_ca_cert=os.getenv("ENVECTOR_KMS_CA_FILE"),
-        kms_access_token=token_from_file("ENVECTOR_KMS_ACCESS_TOKEN_FILE"),
+        kms_access_token=kms_token,
     )
     try:
         expected_version = os.getenv("ENVECTOR_EXPECTED_VERSION")
@@ -191,6 +216,23 @@ def run(command):
             if version != expected_version:
                 raise RuntimeError(f"Expected server version {expected_version!r}, received {version!r}")
         if writes:
+            if check_registration:
+                if key_id not in client.get_key_list():
+                    client.generate_and_register_key()
+                if not has_key_bundle(key_path, key_id):
+                    raise ValueError(
+                        f"Key {key_id!r} is already registered; copy the original bundle into ENVECTOR_KEY_PATH/{key_id}"
+                    )
+            if not kms_address:
+                server_hash = client.get_key_info(key_id).get("sha256sum")
+                if not server_hash:
+                    raise ValueError(f"The server has no SHA-256 for key {key_id!r}; it cannot confirm {key_path / key_id}")
+                if server_hash != hashlib.sha256(client.index_config.eval_key).hexdigest():
+                    raise ValueError(
+                        f"Key {key_id!r} on the server differs from {key_path / key_id}; copy the original bundle there"
+                    )
+            if check_registration:
+                client.load_key()
             seed_index(client, key_id)
         elif command == "verify-persisted":
             summary = index_summary(client)
@@ -198,6 +240,12 @@ def run(command):
                 count = summary["row_count"] if summary is not None else "missing"
                 raise RuntimeError(f"Expected {len(LABELS)} persisted rows in {INDEX_NAME}; found {count}")
             client.load_index(INDEX_NAME)
+        else:
+            summary = index_summary(client)
+            if summary is None:
+                raise RuntimeError(f"Index {INDEX_NAME!r} is missing; run seed first")
+            if summary["key_id"] != key_id:
+                raise RuntimeError(f"Set ENVECTOR_DEMO_KEY_ID to {summary['key_id']!r} to match {INDEX_NAME}")
         result = search_index()
         if command == "verify-readonly":
             result["write_check"] = verify_status(address, secure, token)
@@ -212,9 +260,11 @@ def main():
         "command", choices=["local", "seed", "search", "verify-persisted", "verify-readonly", "verify-unauthenticated"]
     )
     args = parser.parse_args()
+    from pyenvector import EnvectorError
+
     try:
         print(json.dumps(run(args.command), ensure_ascii=False))
-    except (OSError, RuntimeError, ValueError) as exc:
+    except (OSError, RuntimeError, ValueError, EnvectorError) as exc:
         parser.exit(1, f"Deployment verification failed: {exc}\n")
 
 
